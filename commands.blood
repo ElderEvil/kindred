@@ -94,7 +94,7 @@ pub fn enroll(at: Place, name: str) needs { CamSys, std.sys.Fs, std.sys.Stdio } 
     let nets = load_nets(at.models)?
     let samples = gather(nets, at.camera, ENROLL_SAMPLES, [])?
     add_face(at.store, at.uid, name, combine(samples)?)?
-    std.sys.Stdio.write_out("enrolled $name\n")?
+    std.sys.Stdio.write_out("enrolled $name. We're related now.\n")?
 }
 
 /// True when a frame matches an enrolled face.

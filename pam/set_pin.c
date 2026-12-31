@@ -88,6 +88,6 @@ int main(int argc, char **argv)
     explicit_bzero(a, sizeof a);
     explicit_bzero(b, sizeof b);
     if (r) { fprintf(stderr, "failed: %s\n", strerror(-r)); return 1; }
-    printf("PIN set for %s. It works only together with an enrolled face.\n", p->pw_name);
+    printf("PIN set for %s. It works only together with an enrolled face. Take it to the grave.\n", p->pw_name);
     return 0;
 }

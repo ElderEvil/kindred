@@ -2,8 +2,8 @@
 /// takes a picture and changes nothing.
 namespace kindred
 
-/// How a PAM file uses Kindred. Only the exact lines from the README are recognised. `Risky`: something
-/// with the `face` option that is not the README's pair, so the face might be enough. `Unknown`: any
+/// How a PAM file uses Kindred. Only the exact lines from docs/LOGIN.md are recognised. `Risky`: something
+/// with the `face` option that is not the guide's pair, so the face might be enough. `Unknown`: any
 /// other mention.
 @derive(std.Eq, std.Show, Copy)
 pub enum Wired { Off, Pin, Unlock, WithKey, Risky, Unknown }
@@ -69,8 +69,8 @@ priv fn pam(path: str) -> Wired needs { std.sys.Fs } {
 /// Lines doctor does not know. It cannot say what they do, so it never suggests removing part of them.
 /// Only sudo's and the lock screen's own files may use Kindred at all.
 priv fn unknown(what: str, path: str, w: Wired) -> Finding {
-    let danger = if w == .Risky { "DANGER: may accept the face alone, and a photo might pass. " } else { "not the lines from the README, so not checked. " }
-    let how = if path == SUDO_FILE || path == KDE_FILE { "put back the original $path or copy the README's lines exactly" } else { "put back the original $path. Kindred does not belong in this file" }
+    let danger = if w == .Risky { "DANGER: may accept the face alone, and a photo might pass. " } else { "not the lines from the guide, so not checked. " }
+    let how = if path == SUDO_FILE || path == KDE_FILE { "put back the original $path or copy the lines from /usr/share/doc/kindred/docs/LOGIN.md exactly" } else { "put back the original $path. Kindred does not belong in this file" }
     fix(what, "${danger}Open a root terminal (sudo -s), then $how")
 }
 
@@ -149,6 +149,6 @@ priv fn tell(all: [Finding]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoErr
         for _ in f.what.len()..14 { gap.push(" ") }
         std.sys.Stdio.write_out("$mark  ${f.what}$gap${f.say}\n")?
     }
-    std.sys.Stdio.write_out(if wrong == 0 { "\nFound nothing to fix. To try your face: sudo kindred test\n" } else { "\nTo fix: $wrong\n" })?
+    std.sys.Stdio.write_out(if wrong == 0 { "\nFound nothing to fix. Your bloodwork came back clean. To try your face: sudo kindred test\n" } else { "\nTo fix: $wrong\n" })?
     if wrong == 0 { 0 } else { 1 }
 }

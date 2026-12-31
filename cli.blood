@@ -7,7 +7,7 @@ namespace kindred
 pub const STORE: str = "/var/lib/kindred"
 pub const MODELS: str = "/usr/share/kindred"
 
-pub const HELP: str = "Kindred recognises your face with an infrared camera.\n\n  sudo kindred setup [N]      find the infrared camera and remember it\n  sudo kindred add NAME       add your face under a name, such as 'me' or 'glasses'\n  sudo kindred pin            choose the PIN that goes with it (pin --remove: forget it)\n  sudo kindred test           check whether the camera recognises you\n  sudo kindred doctor         check that everything is set up, without the camera\n  sudo kindred list           show the names of your enrolled faces\n  sudo kindred remove NAME    forget one\n\nAdd --user LOGIN to act for someone else. None of this changes how you log in:\nsee /usr/share/doc/kindred/README.md for that.\n"
+pub const HELP: str = "Kindred recognises your face with an infrared camera.\n\n  sudo kindred setup [N]      find the infrared camera and remember it\n  sudo kindred add NAME       add your face under a name, such as 'me' or 'glasses'\n  sudo kindred pin            choose the PIN that goes with it (pin --remove: forget it)\n  sudo kindred test           check whether the camera recognises you\n  sudo kindred doctor         check that everything is set up, without the camera\n  sudo kindred list           show the names of your enrolled faces\n  sudo kindred remove NAME    forget one\n\nAdd --user LOGIN to act for someone else. None of this changes how you log in:\nsee /usr/share/doc/kindred/docs/LOGIN.md for that.\n"
 
 @derive(std.Eq, std.Show)
 pub enum Command { Setup(Option<u64>), Enroll(str), Pin, Unpin, Test, Doctor, List, Remove(str) }
@@ -78,7 +78,7 @@ priv fn tested(id: CameraId) -> bool { id == BRIO }
 
 priv fn setup(pick: Option<u64>) -> CameraId needs { CamSys, std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError } {
     let found = detect_cameras()
-    if found.len() == 0 { fail Refused { why: "no infrared camera found. Kindred needs one; an ordinary webcam is too easy to fool" } }
+    if found.len() == 0 { fail Refused { why: "no infrared camera found. Can't get blood from a stone. Kindred needs one; an ordinary webcam is too easy to fool" } }
     let choice: Option<CameraId> = .None
     if pick is .Some(n) { for f in found { if f.0.to_u64() == n { choice = .Some(f.1) } } } else if found.len() == 1 && tested(found[0].1) { choice = .Some(found[0].1) }
     let .Some(id) = choice else {
@@ -98,7 +98,7 @@ pub fn command(a: [str]) -> u8 needs { CamSys, HostSys, std.sys.Env, std.sys.Fs,
         return 2
     }
     if HostSys.euid() != 0 {
-        std.sys.Stdio.eprintln("run it with sudo: sudo kindred ${a[0]}")
+        std.sys.Stdio.eprintln("run it with sudo: sudo kindred ${a[0]}\nBlue bloods only.")
         return 1
     }
     try {
@@ -133,8 +133,8 @@ priv fn ask_service(uid: u32) -> u8 needs { HostSys, std.sys.Stdio } fails { std
     std.sys.Stdio.write_out("Look at the camera.\n")?
     let r = HostSys.ask(uid)
     std.sys.Stdio.write_out(match r {
-        1 => "recognised\n",
-        0 => "not recognised\n",
+        1 => "recognised. Blood is thicker than passwords.\n",
+        0 => "not recognised. You're not my type.\n",
         2 => "refused. It works only at the unlocked desktop of this computer, for someone with an enrolled face, and pauses for ten minutes after five failures\n",
         3 => "the camera is in use by another program\n",
         _ => "no answer. Is the camera plugged in? See: systemctl status kindred.socket kindred.service\n",
@@ -155,12 +155,15 @@ priv fn act(c: Command, uid: u32) -> u8 needs { CamSys, std.sys.Fs, std.sys.Stdi
     match c {
         .Setup(pick) => { let _ = setup(pick)?; 0 }
         .List => {
-            for f in load_faces(STORE, uid)? { std.sys.Stdio.write_out("${f.name}\n")? }
+            let faces = load_faces(STORE, uid)?
+            // Not on standard output: a script reading the list gets names only.
+            if faces.len() == 0 { std.sys.Stdio.eprintln("no faces yet. The family tree is empty. Add yours: sudo kindred add me") }
+            for f in faces { std.sys.Stdio.write_out("${f.name}\n")? }
             0
         }
         .Remove(name) => {
             remove_face(STORE, uid, name)?
-            std.sys.Stdio.write_out("removed $name\n")?
+            std.sys.Stdio.write_out("removed $name. Disowned.\n")?
             0
         }
         .Enroll(name) => {

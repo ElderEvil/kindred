@@ -1,5 +1,5 @@
 Name:           kindred
-Version:        0.3.0
+Version:        0.4.0
 Release:        1%{?dist}
 Summary:        Face recognition for Linux logins with an infrared camera
 # Kindred and YuNet are MIT, SFace is Apache-2.0.

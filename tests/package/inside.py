@@ -72,7 +72,7 @@ if PART == "service":
     o = under_manager("echo correct-horse | sudo -S /away kindred test"); w = why(); check("the face test goes back to the caller's terminal", "refused" in o.stdout and "not at the desk" in w, o.stdout + o.stderr + w)
     o = sh("runuser -u bob -- true; SUDO_UID=1000 kindred test"); check("a test from elsewhere is still refused", o.returncode == 3 and "not at the desk" not in why(), o.stdout + why())
     o = sh("kindred dev serve /tmp"); check("no development commands inside", o.returncode == 2 and b"captures/" not in open("/usr/bin/kindred", "rb").read(), o.stdout)
-    o = sh("SUDO_UID=1000 kindred list"); check("empty list works as root", o.returncode == 0, o.stderr)
+    o = sh("SUDO_UID=1000 kindred list"); check("empty list works as root, with nothing on standard output", o.returncode == 0 and o.stdout == "" and "no faces yet" in o.stderr, o.stdout + o.stderr); check("the login guide is installed", "pam_kindred.so unlock" in open("/usr/share/doc/kindred/docs/LOGIN.md").read())
     check("root alone must name a user", "--user" in sh("env -u SUDO_UID kindred list").stderr)
     check("unknown user", "no user called" in sh("kindred list --user nobody-here").stderr)
     

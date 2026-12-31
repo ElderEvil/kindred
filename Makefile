@@ -52,6 +52,7 @@ install: all
 	install -D -m 644 packaging/tmpfiles.conf $(DESTDIR)$(PREFIX)/lib/tmpfiles.d/kindred.conf
 	install -D -m 644 packaging/kindred.preset $(DESTDIR)$(PREFIX)/lib/systemd/system-preset/80-kindred.preset
 	install -D -m 644 README.md $(DESTDIR)$(PREFIX)/share/doc/kindred/README.md
+	install -D -m 644 docs/LOGIN.md $(DESTDIR)$(PREFIX)/share/doc/kindred/docs/LOGIN.md
 
 clean:
 	rm -rf build

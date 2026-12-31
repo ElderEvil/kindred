@@ -1,10 +1,12 @@
 #!/bin/sh
-# Installs dist/kindred-*.rpm in four throwaway containers at once and tests it with real systemd and sudo.
+# Installs this version's package from dist/ in four throwaway containers at once and tests it with real systemd and sudo.
 cd "$(dirname "$0")/../.." || exit 1
 T=$(mktemp -d); N=kindred-test-$$
+V=$(sed -n 's/.*version: "\(.*\)".*/\1/p' package.blood)
+mkdir "$T/dist" && cp dist/kindred-"$V"-*.rpm "$T/dist/" || exit 1
 trap 'podman rm -f -t 0 $N-service $N-face $N-other $N-lock >/dev/null 2>&1; rm -rf "$T"' EXIT
 part() {
-    podman run -d --name $N-$1 --systemd=always --security-opt label=disable -v "$PWD/dist:/dist:ro" -v "$PWD/tests:/tests:ro" -v "$PWD/csrc:/csrc:ro" localhost/kindred-build /sbin/init >/dev/null || return 1
+    podman run -d --name $N-$1 --systemd=always --security-opt label=disable -v "$T/dist:/dist:ro" -v "$PWD/tests:/tests:ro" -v "$PWD/csrc:/csrc:ro" localhost/kindred-build /sbin/init >/dev/null || return 1
     for _ in $(seq 40); do podman exec $N-$1 systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded' && break; sleep 0.25; done
     podman exec -t $N-$1 python3 /tests/package/inside.py $1
 }
