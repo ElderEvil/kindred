@@ -2,8 +2,8 @@ Name:           kindred
 Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Face recognition for Linux logins with an infrared camera
-# The program's own licence is still to be chosen. Models: YuNet MIT, SFace Apache-2.0.
-License:        LicenseRef-Undecided AND MIT AND Apache-2.0
+# Kindred and YuNet are MIT, SFace is Apache-2.0.
+License:        MIT AND Apache-2.0
 Source0:        kindred-%{version}.tar
 ExclusiveArch:  x86_64
 BuildRequires:  gcc make pam-devel libxcrypt-devel systemd-devel systemd-rpm-macros

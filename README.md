@@ -2,6 +2,11 @@
 
 **Native facial authentication for Linux, written in Blood.**
 
+> [!WARNING]
+> Early and experimental: one person's project, tested on one computer (Bazzite, Fedora 45, KDE Plasma 6.8) with one
+> camera, without an independent security audit. A mistake in a login file can lock you out, so keep the way back
+> described below.
+
 It uses an infrared camera (the kind sold for
 "Windows Hello") and runs entirely on your computer. No picture is ever saved.
 
@@ -119,7 +124,11 @@ while the screen is locked, when somebody else is at the desk, or after 5 failed
     packaging/build-rpm.sh      # makes dist/kindred-*.rpm in a Fedora container
     tests/package/run.sh        # tests that package in containers, without a camera
 
-You need podman, and the Blood toolchain in `~/.blood`. The models are YuNet (MIT) and SFace (Apache 2.0).
+You need podman, and the Blood toolchain in `~/.blood`. 
+## Licence
+
+MIT, see `LICENSE`. The two models, which are downloaded and not part of this repository, are YuNet (MIT) and SFace
+(Apache 2.0); their licences are in `models/`.
 
 ## Remove
 

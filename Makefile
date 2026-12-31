@@ -46,7 +46,7 @@ install: all
 	install -D -m 644 packaging/kindred-manage.pam $(DESTDIR)$(PREFIX)/lib/pam.d/kindred-manage
 	install -D -m 755 build/pam_kindred.so $(DESTDIR)$(PAMDIR)/pam_kindred.so
 	install -D -m 644 -t $(DESTDIR)$(PREFIX)/share/kindred models/yunet.kndm models/sface.kndm
-	install -D -m 644 -t $(DESTDIR)$(PREFIX)/share/licenses/kindred models/LICENSE.yunet models/LICENSE.sface
+	install -D -m 644 -t $(DESTDIR)$(PREFIX)/share/licenses/kindred LICENSE models/LICENSE.yunet models/LICENSE.sface
 	install -D -m 644 -t $(DESTDIR)$(UNITDIR) packaging/kindred.socket packaging/kindred.service packaging/kindred-unlock.socket packaging/kindred-unlock@.service
 	install -D -m 644 packaging/sysusers.conf $(DESTDIR)$(PREFIX)/lib/sysusers.d/kindred.conf
 	install -D -m 644 packaging/tmpfiles.conf $(DESTDIR)$(PREFIX)/lib/tmpfiles.d/kindred.conf
