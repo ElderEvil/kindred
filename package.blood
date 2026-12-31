@@ -1,0 +1,14 @@
+Package {
+    name: "kindred"
+    version: "0.2.0"
+    entry: "kindred.main"
+    ffi: Ffi {
+        symbols: ["kindred_cam_*", "kindred_sys_*", "kindred_srv_*"]
+        linux: Link {
+            c_sources: ["csrc/cam.c", "csrc/sys.c", "csrc/server.c", "csrc/session.c", "csrc/client.c"]
+            libs: ["systemd"]
+            lib_dirs: ["vendor/lib"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
+}

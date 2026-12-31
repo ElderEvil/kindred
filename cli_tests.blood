@@ -1,0 +1,22 @@
+namespace kindred
+
+test "commands parse exactly or not at all" {
+    assert parse_command(["setup"]) == .Some((.Setup(.None), .None))
+    assert parse_command(["setup", "3"]) == .Some((.Setup(.Some(3)), .None))
+    assert parse_command(["enroll", "me", "--user", "ann"]) == .Some((.Enroll("me"), .Some("ann")))
+    assert parse_command(["test"]) == .Some((.Test, .None))
+    assert parse_command([]).is_none()
+    assert parse_command(["enroll"]).is_none()
+    assert parse_command(["enroll", "--user", "ann"]).is_none()
+    assert parse_command(["enroll", "-x"]).is_none()
+    assert parse_command(["test", "me"]).is_none()
+    assert parse_command(["setup", "3x"]).is_none()
+    assert parse_command(["remove", "me", "--user", ""]).is_none()
+}
+
+test "the camera choice survives a round trip and nothing else is accepted" {
+    assert parse_camera(camera_text(BRIO)) == .Some(BRIO)
+    for bad in ["", "1 2 3 340 340", "1 2 3 340\n", "1 2 3 340 340 5\n", "1 2 3 40 340\n", "01 2 3 340 340\n", "1  2 3 340 340\n", "a 2 3 340 340\n", "1 2 3 340 340\n\n"] {
+        assert parse_camera(bad).is_none()
+    }
+}

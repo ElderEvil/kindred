@@ -1,0 +1,30 @@
+namespace kindred
+
+priv fn open_errno(path: str) -> i32 needs { CamSys } {
+    try {
+        let c = Camera.open(path, BRIO)?
+        c.close()
+        0
+    } catch {
+        CamError { code } => code,
+    }
+}
+
+test "a missing device is ENOENT" {
+    provide { CamSys } { assert open_errno("/dev/kindred-missing") == 2 }
+}
+
+test "a character device that is not a camera is ENODEV" {
+    provide { CamSys } { assert open_errno("/dev/null") == 19 }
+}
+
+test "a writable regular file is ENODEV" {
+    provide { CamSys } { assert open_errno("package.blood") == 19 }
+}
+
+test "an empty path or one with a NUL is EINVAL" {
+    provide { CamSys } {
+        assert open_errno("") == 22
+        assert open_errno("/dev/null\0x") == 22
+    }
+}

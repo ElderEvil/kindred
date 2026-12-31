@@ -1,0 +1,95 @@
+/// Milestone 1.5: speed of the kernel that dominates SFace and YuNet.
+/// A 1x1 convolution is C[out, pixel] += W[out, in] * X[in, pixel].
+namespace kindred_bench
+
+/// Adds `w * x` into `c`. `m` must be a multiple of 4 and `n` a multiple of 16.
+pub fn pointwise(m: u64, n: u64, k: u64, w: [f32], x: [f32], mut c: [f32]) {
+    for bi in 0..m / 4 {
+        let i = bi * 4
+        for bj in 0..n / 16 {
+            let j = bj * 16
+            let a0 = std.simd.f32x8.splat(0.0)
+            let a1 = std.simd.f32x8.splat(0.0)
+            let b0 = std.simd.f32x8.splat(0.0)
+            let b1 = std.simd.f32x8.splat(0.0)
+            let c0 = std.simd.f32x8.splat(0.0)
+            let c1 = std.simd.f32x8.splat(0.0)
+            let d0 = std.simd.f32x8.splat(0.0)
+            let d1 = std.simd.f32x8.splat(0.0)
+            for p in 0..k {
+                let x0 = std.simd.f32x8.load_slice(x, p * n + j)
+                let x1 = std.simd.f32x8.load_slice(x, p * n + j + 8)
+                let wa = std.simd.f32x8.splat(w[i * k + p])
+                let wb = std.simd.f32x8.splat(w[(i + 1) * k + p])
+                let wc = std.simd.f32x8.splat(w[(i + 2) * k + p])
+                let wd = std.simd.f32x8.splat(w[(i + 3) * k + p])
+                a0 = std.simd.f32x8.fma(wa, x0, a0)
+                a1 = std.simd.f32x8.fma(wa, x1, a1)
+                b0 = std.simd.f32x8.fma(wb, x0, b0)
+                b1 = std.simd.f32x8.fma(wb, x1, b1)
+                c0 = std.simd.f32x8.fma(wc, x0, c0)
+                c1 = std.simd.f32x8.fma(wc, x1, c1)
+                d0 = std.simd.f32x8.fma(wd, x0, d0)
+                d1 = std.simd.f32x8.fma(wd, x1, d1)
+            }
+            put(mut c, i * n + j, a0, a1)
+            put(mut c, (i + 1) * n + j, b0, b1)
+            put(mut c, (i + 2) * n + j, c0, c1)
+            put(mut c, (i + 3) * n + j, d0, d1)
+        }
+    }
+}
+
+priv fn put(mut c: [f32], at: u64, lo: simd<f32, 8>, hi: simd<f32, 8>) {
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, at) + lo, mut c, at)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, at + 8) + hi, mut c, at + 8)
+}
+
+/// The obvious triple loop, as the reference.
+pub fn naive(m: u64, n: u64, k: u64, w: [f32], x: [f32], mut c: [f32]) {
+    for i in 0..m {
+        for p in 0..k {
+            for j in 0..n { c[i * n + j] += w[i * k + p] * x[p * n + j] }
+        }
+    }
+}
+
+/// Small integers, so both versions must agree exactly.
+priv fn ramp(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { v.push((i * 7 % 13).to_f32() - 6.0) }
+    v
+}
+
+test "the SIMD kernel matches the triple loop" {
+    let w = ramp(8 * 5)
+    let x = ramp(5 * 32)
+    let a: Vec<f32> = Vec.filled(8 * 32, 1.0)
+    let b: Vec<f32> = Vec.filled(8 * 32, 1.0)
+    pointwise(8, 32, 5, w, x, mut a)
+    naive(8, 32, 5, w, x, mut b)
+    for i in 0..a.len() { assert a[i] == b[i] }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m: u64 = 256
+    let k: u64 = 256
+    let n: u64 = 192
+    let w = ramp(m * k)
+    let x = ramp(k * n)
+    for which in 0..2u64 {
+        let times: Vec<u64> = []
+        let check: f32 = 0.0
+        for _r in 0..60u64 {
+            let c: Vec<f32> = Vec.filled(m * n, 0.0)
+            let t0 = std.perf.now_ns()
+            if which == 0 { pointwise(m, n, k, w, x, mut c) } else { naive(m, n, k, w, x, mut c) }
+            times.push(std.perf.now_ns() - t0)
+            check += c[777]
+        }
+        times.sort()
+        let med = times[29]
+        let name = if which == 0 { "simd " } else { "naive" }
+        std.sys.Stdio.write_out("$name median ${med / 1000} us, p95 ${times[56] / 1000} us, ${m * k * n * 10 / med} MACs/10ns, check $check\n")?
+    }
+}

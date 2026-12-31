@@ -1,0 +1,49 @@
+/// Messages between `pam_kindred` and the daemon. `csrc/client.c` is the other side, and both
+/// test the same byte vectors. Everything is little-endian and exactly 32 bytes.
+namespace kindred
+
+pub const MESSAGE_BYTES: u64 = 32
+priv const REQUEST_MAGIC: u32 = 0x51444e4b
+priv const REPLY_MAGIC: u32 = 0x52444e4b
+priv const PROTOCOL: u32 = 1
+pub const MAX_WAIT_MS: u32 = 5000
+
+/// Never zero, and far apart, so neither cleared memory nor a flipped bit reads as a match.
+@derive(std.Eq, std.Show, Copy)
+pub enum Verdict { Match, NoMatch, Refused, Busy, Unavailable }
+
+pub fn verdict_word(v: Verdict) -> u32 {
+    match v {
+        .Match => 0x6d3a91c5,
+        .NoMatch => 0x92c56e3a,
+        .Refused => 0x1be7485d,
+        .Busy => 0xe418b7a2,
+        .Unavailable => 0x57a20cf6,
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct VerifyRequest {
+    pub uid: u32,
+    pub wait_ms: u32,
+    /// Random bytes that tie the reply to this request.
+    pub nonce: [u8; 16],
+}
+
+/// `None` for anything but a well-formed request.
+pub fn parse_request(b: [u8]) -> Option<VerifyRequest> {
+    if b.len() != MESSAGE_BYTES { return .None }
+    if std.bytes.load_u32_le(b, 0) != REQUEST_MAGIC || std.bytes.load_u32_le(b, 4) != PROTOCOL { return .None }
+    let wait_ms = std.bytes.load_u32_le(b, 12)
+    if wait_ms == 0 || wait_ms > MAX_WAIT_MS { return .None }
+    let nonce: [u8; 16] = [0; 16]
+    for i in 0..16u64 { nonce[i] = b[16 + i] }
+    .Some(VerifyRequest { uid: std.bytes.load_u32_le(b, 8), wait_ms, nonce })
+}
+
+pub fn reply_bytes(v: Verdict, r: VerifyRequest) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(MESSAGE_BYTES)
+    for w in [REPLY_MAGIC, PROTOCOL, verdict_word(v), 0] { b.push_u32_le(w) }
+    for x in r.nonce { b.push(x) }
+    b
+}

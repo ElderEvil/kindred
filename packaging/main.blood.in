@@ -1,0 +1,14 @@
+namespace kindred
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, CamSys, HostSys, SrvSys } {
+        let args = std.os.args()
+        if args.len() != 1 || args[0] != "daemon" { return command(args) }
+        try {
+            let nets = load_nets(MODELS)?
+            provide { Networks(move nets), Chosen(STORE), Lens, Desk, Shelf(STORE) } { daemon() }
+        } catch {
+            BadModel { .. } | std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read the models in $MODELS"); 1 },
+        }
+    }
+}

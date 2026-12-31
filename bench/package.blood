@@ -1,0 +1,4 @@
+Package {
+    name: "kindred_bench"
+    entry: "kindred_bench.main"
+}

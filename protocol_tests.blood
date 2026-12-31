@@ -1,0 +1,39 @@
+namespace kindred
+
+/// The vector in `tests/client_test.c`: uid 1000, 3000 ms, nonce 0 to 15.
+priv fn sample_request() -> Vec<u8> {
+    let b: Vec<u8> = [0x4b, 0x4e, 0x44, 0x51, 1, 0, 0, 0, 0xe8, 0x03, 0, 0, 0xb8, 0x0b, 0, 0]
+    for i in 0..16u64 { b.push(i.to_u8()) }
+    b
+}
+
+test "the shared request vector parses" {
+    let .Some(r) = parse_request(sample_request()) else { fail NotFound {} }
+    assert r.uid == 1000 && r.wait_ms == 3000 && r.nonce[0] == 0 && r.nonce[15] == 15
+}
+
+test "the shared reply vector" {
+    let .Some(r) = parse_request(sample_request()) else { fail NotFound {} }
+    let want: Vec<u8> = [0x4b, 0x4e, 0x44, 0x52, 1, 0, 0, 0, 0xc5, 0x91, 0x3a, 0x6d, 0, 0, 0, 0]
+    for i in 0..16u64 { want.push(i.to_u8()) }
+    assert reply_bytes(.Match, r) == want
+}
+
+test "malformed requests are refused" {
+    let good = sample_request()
+    assert parse_request([]).is_none()
+    assert parse_request(good.slice(0, 31)).is_none()
+    let long = good.clone()
+    long.push(0)
+    assert parse_request(long).is_none()
+    // Magic, version, and a wait of more than five seconds.
+    for at in [0u64, 4, 14] {
+        let bad = good.clone()
+        bad[at] = 0xff
+        assert parse_request(bad).is_none()
+    }
+    let never = good.clone()
+    never[12] = 0
+    never[13] = 0
+    assert parse_request(never).is_none()
+}

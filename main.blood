@@ -1,0 +1,265 @@
+namespace kindred
+
+priv const USAGE: str = "usage: kindred dev enroll STORE NAME [--from PREFIX]  (look straight at the camera)\n       kindred dev test STORE [--from PREFIX]\n       kindred dev list STORE\n       kindred dev remove STORE NAME\n       kindred dev probe DEVICE [--save NAME.pgm]   (saved in ./captures)\n       kindred dev capture DEVICE PREFIX              (40 guided frames, about a minute)\n       kindred dev infer MODEL IN.f32 C H W OUT.f32   (development: raw network output)\n       kindred dev face IN.u8 W H OUT.f32             (development: faces, crop and embedding)\n       kindred dev timing DEVICE PREFIX               (development: time from camera start to a match)\n       kindred dev people alone|together|trace PREFIX [--from OTHER]   (development: scores of another person)\n       kindred dev simulate DIR WHO                   (development: the daemon with a pretend camera)\n       kindred dev serve DIR STORE [--from PREFIX]     (development: the daemon, on the camera or saved frames)\n"
+/// Auto-exposure needs about two seconds to settle, so a frame to keep comes only from the last few.
+priv const WARMUP_FRAMES: u64 = 60
+priv const KEEP_FRAMES: u64 = 4
+
+/// Streams frames, prints one brightness line each, and returns the brightest settled one.
+/// The emitter lights every other frame, so the last few normally include a lit one.
+priv fn probe(c: Camera) -> Frame needs { CamSys, std.sys.Stdio } fails { CamError, std.sys.IoError } {
+    for _i in 0..WARMUP_FRAMES {
+        let f = c.next(3000)?
+        report(f)?
+    }
+    let best = c.next(1000)?
+    report(best)?
+    for _i in 1..KEEP_FRAMES {
+        let f = c.next(1000)?
+        report(f)?
+        if stats(f.pixels).mean_milli > stats(best.pixels).mean_milli { best = move f }
+    }
+    best
+}
+
+priv fn report(f: Frame) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = stats(f.pixels)
+    std.sys.Stdio.write_out("seq=${f.sequence} t_us=${f.time_us} min=${s.min} max=${s.max} mean_milli=${s.mean_milli} saturated_milli=${s.saturated_milli}\n")?
+}
+
+/// A plain `.pgm` file name, so images cannot be written outside `captures/`.
+priv fn valid_name(name: str) -> bool {
+    name.len() > 4 && name.ends_with(".pgm") && !name.starts_with(".") && !name.contains("/")
+}
+
+test "save names stay inside captures" {
+    assert valid_name("m1.pgm")
+    assert !valid_name("../m1.pgm")
+    assert !valid_name("/tmp/m1.pgm")
+    assert !valid_name(".pgm")
+    assert !valid_name("m1.txt")
+}
+
+/// Writes a private (0600) file and refuses to replace an existing one.
+priv fn save(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(move fd)
+    // Never leave part of a biometric image behind.
+    if written.is_err() || closed.is_err() {
+        try { std.sys.Fs.remove(path)? } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not delete the partial image: $path"),
+        }
+    }
+    written?
+    closed?
+}
+
+priv fn run(device: str, save_to: Option<str>) needs { CamSys, std.sys.Stdio, std.sys.Fs } fails { CamError, std.sys.IoError } {
+    let c = Camera.open(device, BRIO)?
+    defer Camera.close(move c)
+    let best = probe(c)?
+    if stats(best.pixels).mean_milli < LIT_MEAN_MILLI { fail CamError { code: 61 } }
+    if save_to is .Some(path) {
+        save(path, pgm(best.pixels, BRIO.width, BRIO.height).view_of())?
+    }
+}
+
+priv const POSES: [str; 5] = [
+    "look straight at the camera",
+    "slowly turn your head left and right",
+    "slowly tilt your head up and down",
+    "lean in close",
+    "sit back, further away",
+]
+priv const FRAMES_PER_POSE: u64 = 8
+/// Frames skipped between saves, so a pose has time to change (about a second).
+priv const FRAME_GAP: u64 = 30
+
+/// Saves lit frames for each pose as `captures/PREFIX-<pose>-<n>.pgm`.
+priv fn capture(device: str, prefix: str) needs { CamSys, std.sys.Stdio, std.sys.Fs } fails { CamError, std.sys.IoError } {
+    let c = Camera.open(device, BRIO)?
+    defer Camera.close(move c)
+    for p in 0..POSES.len() {
+        std.sys.Stdio.write_out("${p + 1}/${POSES.len()}: ${POSES[p]}\n")?
+        for _i in 0..WARMUP_FRAMES { let _ = c.next(3000)? }
+        for n in 0..FRAMES_PER_POSE {
+            for _i in 0..FRAME_GAP { let _ = c.next(1000)? }
+            let f = next_lit(c, std.perf.now_ns() + 2000000000)?
+            save("captures/$prefix-${p + 1}-${n + 1}.pgm", pgm(f.pixels, BRIO.width, BRIO.height).view_of())?
+        }
+    }
+    std.sys.Stdio.write_out("done, the camera is off\n")?
+}
+
+/// A command-line image or tensor side.
+priv fn side(text: str) -> u64 fails { BadModel, std.Malformed, std.Overflow } {
+    let n = std.num.parse_u64(text)?
+    if n == 0 || n > MAX_SIDE { fail BadModel { at: n } }
+    n
+}
+
+/// Runs a model file on raw little-endian floats and writes every output, one after another.
+priv fn infer(a: [str]) needs { std.sys.Stdio, std.sys.Fs } fails { BadModel, std.Malformed, std.Overflow, std.sys.IoError } {
+    let m = Model.parse(load(a[1], MODEL_BYTES)?.view_of())?
+    let c = side(a[3])?
+    let h = side(a[4])?
+    let w = side(a[5])?
+    let raw = load(a[2], std.num.min(c * h * w * 4, MAX_VALUES * 4))?
+    if raw.len() != c * h * w * 4 { fail BadModel { at: raw.len() } }
+    let data: Vec<f32> = Vec.with_capacity(raw.len() / 4)
+    for i in 0..raw.len() / 4 { data.push(std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), i * 4))) }
+    let input = Tensor { c, h, w, data }
+    let t0 = std.perf.now_ns()
+    let outs = m.run(move input)?
+    std.sys.Stdio.write_out("run_us=${(std.perf.now_ns() - t0) / 1000}\n")?
+    let bytes = std.bytes.Bytes.new()
+    for t in outs { for v in t.data { bytes.push_u32_le(std.f32.to_bits(v)) } }
+    std.sys.Fs.write(a[6], bytes.view_of().to_vec())?
+}
+
+/// Runs the whole pipeline on raw grey pixels. Writes the face count, fifteen numbers per
+/// face, then the first face's crop and embedding.
+priv fn face(a: [str]) needs { std.sys.Stdio, std.sys.Fs } fails { BadModel, std.Malformed, std.Overflow, std.sys.IoError } {
+    let yunet = Model.parse(load("models/yunet.kndm", MODEL_BYTES)?.view_of())?
+    let sface = Model.parse(load("models/sface.kndm", MODEL_BYTES)?.view_of())?
+    let w = side(a[2])?
+    let h = side(a[3])?
+    let img = load(a[1], w * h)?
+    let t0 = std.perf.now_ns()
+    let faces = detect(yunet, img.view_of(), w, h, 0.6)?
+    let t1 = std.perf.now_ns()
+    let out: Vec<f32> = [faces.len().to_f32()]
+    for f in faces {
+        for v in [f.x, f.y, f.w, f.h] { out.push(v) }
+        for v in f.marks { out.push(v) }
+        out.push(f.score)
+    }
+    if faces.len() > 0 {
+        let crop = align(img.view_of(), w, h, faces[0])?
+        let e = embed(sface, crop)?
+        for p in crop { out.push(p.to_f32()) }
+        for v in e { out.push(v) }
+    }
+    std.sys.Stdio.write_out("detect_us=${(t1 - t0) / 1000} total_us=${(std.perf.now_ns() - t0) / 1000}\n")?
+    let bytes = std.bytes.Bytes.new()
+    for v in out { bytes.push_u32_le(std.f32.to_bits(v)) }
+    std.sys.Fs.write(a[4], bytes.view_of().to_vec())?
+}
+
+priv const TIMING_FRAMES: u64 = 10
+
+/// Opens the camera cold and runs the full pipeline on each lit frame, printing when each answer
+/// was ready. Compares with a template from the straight-ahead captures of PREFIX. Saves nothing.
+priv fn timing(device: str, prefix: str) needs { CamSys, std.sys.Stdio, std.sys.Fs } fails { CamError, BadModel, std.sys.IoError } {
+    let yunet = Model.parse(load("models/yunet.kndm", MODEL_BYTES)?.view_of())?
+    let sface = Model.parse(load("models/sface.kndm", MODEL_BYTES)?.view_of())?
+    let w = BRIO.width.to_u64()
+    let h = BRIO.height.to_u64()
+    let header = pgm([], BRIO.width, BRIO.height).len()
+    let template: Vec<f32> = Vec.filled(EMBEDDING, 0.0)
+    for i in 0..FRAMES_PER_POSE {
+        let file = load("captures/$prefix-1-${i + 1}.pgm", header + w * h)?
+        if file.len() != header + w * h { fail BadModel { at: file.len() } }
+        let img = file.view_of()[header..file.len()]
+        let faces = detect(yunet, img, w, h, 0.6)?
+        if faces.len() != 1 { fail BadModel { at: faces.len() } }
+        let e = embed(sface, align(img, w, h, faces[0])?)?
+        for k in 0..EMBEDDING { template[k] += e[k] }
+    }
+    let sum: f32 = 0.0
+    for v in template { sum += v * v }
+    let norm = std.f32.sqrt(sum)
+    for k in 0..EMBEDDING { template[k] = template[k] / norm }
+
+    let t0 = std.perf.now_ns()
+    let c = Camera.open(device, BRIO)?
+    defer Camera.close(move c)
+    let opened = (std.perf.now_ns() - t0) / 1000000
+    let first: Option<u64> = .None
+    for _i in 0..TIMING_FRAMES {
+        if std.perf.now_ns() - t0 > ATTEMPT_NS { break }
+        let f = next_lit(c, t0 + ATTEMPT_NS)?
+        let got = (std.perf.now_ns() - t0) / 1000000
+        let s = stats(f.pixels)
+        let faces = detect(yunet, f.pixels, w, h, 0.6)?
+        let hit = false
+        if faces.len() == 1 {
+            let e = embed(sface, align(f.pixels, w, h, faces[0])?)?
+            hit = matches(template, e, THRESHOLD)
+        }
+        let done = (std.perf.now_ns() - t0) / 1000000
+        if done * 1000000 >= ATTEMPT_NS { hit = false }
+        if hit && first.is_none() { first = .Some(done) }
+        std.sys.Stdio.write_out("  frame_ms=$got answer_ms=$done mean=${s.mean_milli / 1000} saturated_milli=${s.saturated_milli} faces=${faces.len()} match=$hit\n")?
+    }
+    let answer = if first is .Some(ms) { "$ms" } else { "none" }
+    std.sys.Stdio.write_out("open_ms=$opened first_match_ms=$answer\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, CamSys, HostSys, SrvSys } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "daemon" {
+            return try {
+                let nets = load_nets(MODELS)?
+                provide { Networks(move nets), Chosen(STORE), Lens, Desk, Shelf(STORE) } { daemon() }
+            } catch {
+                BadModel { .. } | std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read the models in $MODELS"); 1 },
+            }
+        }
+        if args.len() == 0 || args[0] != "dev" { return command(args) }
+        let a = args[1..args.len()]
+        let ok = a.len() >= 2 && a[0] == "probe" && (a.len() == 2 || (a.len() == 4 && a[2] == "--save" && valid_name(a[3])))
+        let guided = a.len() == 3 && a[0] == "capture" && valid_name("${a[2]}.pgm")
+        if (a.len() == 7 && a[0] == "infer") || (a.len() == 5 && a[0] == "face") {
+            return try {
+                if a[0] == "face" { face(a)? } else { infer(a)? }
+                0
+            } catch {
+                BadModel { at } => { std.sys.Stdio.eprintln("bad model or input at $at"); 1 },
+                std.Malformed { .. } | std.Overflow { .. } | std.sys.IoError { .. } => { std.sys.Stdio.eprintln("infer failed"); 1 },
+            }
+        }
+        if faces_command(a) is .Some(code) { return code }
+        if people_command(a) is .Some(code) { return code }
+        if a.len() == 3 && a[0] == "simulate" {
+            provide { Pretend(a[2].clone()) } { return serve(a[1]) }
+        }
+        let replay = a.len() == 5 && a[3] == "--from" && valid_name("${a[4]}.pgm")
+        if a.len() >= 3 && a[0] == "serve" && (a.len() == 3 || replay) {
+            return try {
+                let nets = load_nets("models")?
+                if replay {
+                    provide { Networks(move nets), Replay(a[4].clone()), Desk, Shelf(a[2].clone()) } { serve(a[1]) }
+                } else {
+                    provide { Networks(move nets), Infrared(BRIO), Lens, Desk, Shelf(a[2].clone()) } { serve(a[1]) }
+                }
+            } catch {
+                BadModel { .. } | std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read the models"); 1 },
+            }
+        }
+        if a.len() == 3 && a[0] == "timing" && valid_name("${a[2]}.pgm") {
+            return try {
+                timing(a[1], a[2])?
+                0
+            } catch {
+                CamError { code } => { std.sys.Stdio.eprintln("camera error: errno $code"); 1 },
+                BadModel { at } => { std.sys.Stdio.eprintln("bad model or image at $at"); 1 },
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not read the models or captures"); 1 },
+            }
+        }
+        if !ok && !guided {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let save_to: Option<str> = if a.len() == 4 { .Some("captures/${a[3]}") } else { .None }
+        try {
+            if guided { capture(a[1], a[2])? } else { run(a[1], save_to)? }
+            0
+        } catch {
+            CamError { code } => { std.sys.Stdio.eprintln("camera error: errno $code"); 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not write output"); 1 },
+        }
+    }
+}

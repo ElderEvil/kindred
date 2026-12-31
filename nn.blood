@@ -1,0 +1,380 @@
+/// A small CPU interpreter for the YuNet and SFace networks (`namespace kindred`).
+///
+/// Models are the flat files `ref/export.py` writes, little-endian:
+/// `KNDM`, version, op count, slot count, output count, weight count, output slots,
+/// then nine words per op (kind, src, src2, dst, in, out, stride, weights at, bias at),
+/// then the `f32` weights. `Model.parse` checks every index, so `run` cannot read outside them.
+///
+/// The loops are plain on purpose: the compiler vectorizes them well enough, and they stay
+/// easy to audit.
+namespace kindred
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OpKind { Conv1, Conv3, Depthwise3, Relu, Prelu, Pool2, Up2, Add, Affine, Dense, Sigmoid }
+
+priv struct Op {
+    kind: OpKind,
+    src: u64,
+    src2: u64,
+    dst: u64,
+    cin: u64,
+    cout: u64,
+    stride: u64,
+    w: u64,
+    b: u64,
+}
+
+pub struct Model {
+    priv ops: Vec<Op>,
+    priv slots: u64,
+    priv outputs: Vec<u64>,
+    priv weights: Vec<f32>,
+}
+
+/// Channel-first values: `data[(c * h + y) * w + x]`.
+pub struct Tensor {
+    pub c: u64,
+    pub h: u64,
+    pub w: u64,
+    pub data: Vec<f32>,
+}
+
+/// The model file is damaged, or the input does not fit the model.
+@derive(std.Eq, std.Show, Copy)
+pub struct BadModel { pub at: u64 }
+
+priv const MAX_OPS: u64 = 1024
+priv const MAX_CHANNELS: u64 = 4096
+priv const MAX_WEIGHTS: u64 = 64000000
+priv const MAX_SIDE: u64 = 4096
+/// Limits on one run, counted before anything is allocated: values held (4 bytes each) and
+/// multiplications. YuNet at 640x640 needs under a third of either.
+priv const MAX_VALUES: u64 = 64000000
+priv const MAX_MULTIPLIES: u64 = 4000000000
+
+priv fn kind_of(n: u64, at: u64) -> OpKind fails { BadModel } {
+    match n {
+        0 => .Conv1,
+        1 => .Conv3,
+        2 => .Depthwise3,
+        3 => .Relu,
+        4 => .Prelu,
+        5 => .Pool2,
+        6 => .Up2,
+        7 => .Add,
+        8 => .Affine,
+        9 => .Dense,
+        10 => .Sigmoid,
+        _ => fail BadModel { at },
+    }
+}
+
+priv fn weight_len(o: Op) -> u64 {
+    match o.kind {
+        .Conv1 | .Dense => o.cin * o.cout,
+        .Conv3 => o.cin * o.cout * 9,
+        .Depthwise3 => o.cin * 9,
+        .Prelu | .Affine => o.cin,
+        .Relu | .Pool2 | .Up2 | .Add | .Sigmoid => 0,
+    }
+}
+
+priv fn bias_len(o: Op) -> u64 {
+    match o.kind {
+        .Conv1 | .Conv3 | .Depthwise3 | .Dense | .Affine => o.cout,
+        .Relu | .Prelu | .Pool2 | .Up2 | .Add | .Sigmoid => 0,
+    }
+}
+
+/// Little-endian word `i` of the file.
+priv fn word(bytes: [u8], i: u64) -> u64 { std.bytes.load_u32_le(bytes, i * 4).to_u64() }
+
+pub fn Model.parse(bytes: [u8]) -> Model fails { BadModel } {
+    if bytes.len() < 24 || bytes[0] != 75 || bytes[1] != 78 || bytes[2] != 68 || bytes[3] != 77 {
+        fail BadModel { at: 0 }
+    }
+    let nops = word(bytes, 2)
+    let slots = word(bytes, 3)
+    let nout = word(bytes, 4)
+    let nweights = word(bytes, 5)
+    if word(bytes, 1) != 1 || nops == 0 || nops > MAX_OPS || slots == 0 || slots > MAX_OPS + 1 || nout == 0 || nout > slots || nweights > MAX_WEIGHTS {
+        fail BadModel { at: 4 }
+    }
+    let ops_at = 6 + nout
+    let weights_at = ops_at + nops * 9
+    if bytes.len() != (weights_at + nweights) * 4 { fail BadModel { at: bytes.len() } }
+
+    // Slots must be written before they are read, exactly once.
+    let written: Vec<bool> = Vec.filled(slots, false)
+    written[0] = true
+    let ops: Vec<Op> = Vec.with_capacity(nops)
+    for i in 0..nops {
+        let at = ops_at + i * 9
+        let o = Op {
+            kind: kind_of(word(bytes, at), at * 4)?,
+            src: word(bytes, at + 1),
+            src2: word(bytes, at + 2),
+            dst: word(bytes, at + 3),
+            cin: word(bytes, at + 4),
+            cout: word(bytes, at + 5),
+            stride: word(bytes, at + 6),
+            w: word(bytes, at + 7),
+            b: word(bytes, at + 8),
+        }
+        let bad = o.src >= slots || o.src2 >= slots || o.dst >= slots || o.cin == 0 || o.cin > 65536 || o.cout == 0 || o.cout > MAX_CHANNELS || o.stride == 0 || o.stride > 2
+        let keeps_channels = !(o.kind is .Conv1 | .Conv3 | .Dense)
+        if bad || (keeps_channels && o.cin != o.cout) { fail BadModel { at: at * 4 } }
+        if !written[o.src] || !written[o.src2] || written[o.dst] { fail BadModel { at: at * 4 } }
+        if o.w + weight_len(o) > nweights || o.b + bias_len(o) > nweights { fail BadModel { at: at * 4 } }
+        let stride_ok = match o.kind {
+            .Conv3 | .Depthwise3 => true,
+            .Pool2 => o.stride == 2,
+            .Conv1 | .Relu | .Prelu | .Up2 | .Add | .Affine | .Dense | .Sigmoid => o.stride == 1,
+        }
+        if !stride_ok { fail BadModel { at: at * 4 } }
+        written[o.dst] = true
+        ops.push(o)
+    }
+    let outputs: Vec<u64> = []
+    for i in 0..nout {
+        let s = word(bytes, 6 + i)
+        if s >= slots || !written[s] || outputs.contains(s) { fail BadModel { at: (6 + i) * 4 } }
+        outputs.push(s)
+    }
+    let weights: Vec<f32> = Vec.with_capacity(nweights)
+    for i in 0..nweights {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(bytes, (weights_at + i) * 4))
+        if !finite(v) { fail BadModel { at: (weights_at + i) * 4 } }
+        weights.push(v)
+    }
+    Model { ops, slots, outputs, weights }
+}
+
+/// False for NaN and both infinities.
+pub fn finite(x: f32) -> bool { x - x == 0.0 }
+
+@derive(Copy)
+priv struct Shape { c: u64, h: u64, w: u64 }
+
+/// Works out every intermediate shape first, so a bad model or input fails here and not
+/// halfway through with memory exhausted. Sides and channels are capped at each step, which
+/// also keeps the products below from overflowing.
+priv fn preflight(m: Model, input: Shape) fails { BadModel } {
+    let shapes: Vec<Shape> = Vec.filled(m.slots, input)
+    let values = input.c * input.h * input.w
+    let multiplies: u64 = 0
+    for o in m.ops {
+        let x = shapes[o.src]
+        let size = x.c * x.h * x.w
+        if (if o.kind == .Dense { size } else { x.c }) != o.cin { fail BadModel { at: o.dst } }
+        let down = Shape { c: o.cout, h: (x.h - 1) / o.stride + 1, w: (x.w - 1) / o.stride + 1 }
+        let out = match o.kind {
+            .Conv1 | .Conv3 | .Depthwise3 => down,
+            .Dense => Shape { c: o.cout, h: 1, w: 1 },
+            .Pool2 => Shape { c: x.c, h: x.h / 2, w: x.w / 2 },
+            .Up2 => Shape { c: x.c, h: x.h * 2, w: x.w * 2 },
+            .Relu | .Prelu | .Add | .Affine | .Sigmoid => x,
+        }
+        if o.kind == .Add {
+            let y = shapes[o.src2]
+            if y.c != x.c || y.h != x.h || y.w != x.w { fail BadModel { at: o.dst } }
+        }
+        if out.c > MAX_CHANNELS || out.h == 0 || out.h > MAX_SIDE || out.w == 0 || out.w > MAX_SIDE { fail BadModel { at: o.dst } }
+        values += out.c * out.h * out.w
+        multiplies += if o.kind == .Dense { weight_len(o) } else { weight_len(o) * out.h * out.w }
+        if values > MAX_VALUES || multiplies > MAX_MULTIPLIES { fail BadModel { at: o.dst } }
+        shapes[o.dst] = out
+    }
+}
+
+/// Runs the network and returns its outputs in file order.
+pub fn Model.run(m: Model, move input: Tensor) -> Vec<Tensor> fails { BadModel } {
+    let bad = input.c == 0 || input.c > MAX_CHANNELS || input.h == 0 || input.h > MAX_SIDE || input.w == 0 || input.w > MAX_SIDE
+    if bad || input.data.len() != input.c * input.h * input.w { fail BadModel { at: 0 } }
+    preflight(m, Shape { c: input.c, h: input.h, w: input.w })?
+    let slots: Vec<Tensor> = Vec.with_capacity(m.slots)
+    slots.push(move input)
+    for _i in 1..m.slots { slots.push(Tensor { c: 0, h: 0, w: 0, data: [] }) }
+    for o in m.ops {
+        let w = m.weights.view_of()[o.w..o.w + weight_len(o)]
+        let b = m.weights.view_of()[o.b..o.b + bias_len(o)]
+        let out = step(o, w, b, slots[o.src], slots[o.src2])?
+        slots[o.dst] = move out
+    }
+    let outs: Vec<Tensor> = []
+    for s in m.outputs {
+        let t = Tensor { c: 0, h: 0, w: 0, data: [] }
+        std.mem.swap(mut t, mut slots[s])
+        outs.push(move t)
+    }
+    outs
+}
+
+priv fn step(o: Op, w: [f32], b: [f32], x: Tensor, y: Tensor) -> Tensor fails { BadModel } {
+    let size = x.c * x.h * x.w
+    if o.kind == .Dense {
+        if size != o.cin { fail BadModel { at: o.dst } }
+        return dense(o, w, b, x)
+    }
+    if x.c != o.cin { fail BadModel { at: o.dst } }
+    match o.kind {
+        .Conv1 => conv1(o, w, b, x),
+        .Conv3 => conv3(o, w, b, x),
+        .Depthwise3 => depthwise3(o, w, b, x),
+        .Relu => {
+            let data = x.data.clone()
+            for i in 0..size { if data[i] < 0.0 { data[i] = 0.0 } }
+            like(x, move data)
+        }
+        .Prelu => {
+            let data = x.data.clone()
+            let n = x.h * x.w
+            for c in 0..x.c {
+                let slope = w[c]
+                for i in c * n..(c + 1) * n { if data[i] < 0.0 { data[i] = data[i] * slope } }
+            }
+            like(x, move data)
+        }
+        .Affine => {
+            let data = x.data.clone()
+            let n = x.h * x.w
+            for c in 0..x.c {
+                let scale = w[c]
+                let offset = b[c]
+                for i in c * n..(c + 1) * n { data[i] = data[i] * scale + offset }
+            }
+            like(x, move data)
+        }
+        .Sigmoid => {
+            let data = x.data.clone()
+            for i in 0..size { data[i] = sigmoid(data[i]) }
+            like(x, move data)
+        }
+        .Add => {
+            if y.c != x.c || y.h != x.h || y.w != x.w { fail BadModel { at: o.dst } }
+            let data = x.data.clone()
+            for i in 0..size { data[i] += y.data[i] }
+            like(x, move data)
+        }
+        .Pool2 => pool2(x),
+        .Up2 => up2(x),
+        .Dense => fail BadModel { at: o.dst },
+    }
+}
+
+priv fn like(x: Tensor, move data: Vec<f32>) -> Tensor { Tensor { c: x.c, h: x.h, w: x.w, data } }
+
+priv fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(0.0 - x)) }
+
+/// `c.len()` channels of `n` values, each filled with its bias.
+priv fn biased(b: [f32], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(b.len() * n)
+    for v in b { for _i in 0..n { out.push(v) } }
+    out
+}
+
+/// `out += k * x`, element by element.
+priv fn axpy(mut out: [f32], x: [f32], k: f32) {
+    let n = out.len()
+    for i in 0..n { out[i] += k * x[i] }
+}
+
+priv fn conv1(o: Op, w: [f32], b: [f32], x: Tensor) -> Tensor {
+    let n = x.h * x.w
+    let data = biased(b, n)
+    for i in 0..o.cout {
+        for p in 0..o.cin {
+            axpy(mut data.items.slice_mut(i * n, (i + 1) * n), x.data.view_of()[p * n..(p + 1) * n], w[i * o.cin + p])
+        }
+    }
+    Tensor { c: o.cout, h: x.h, w: x.w, data }
+}
+
+priv fn dense(o: Op, w: [f32], b: [f32], x: Tensor) -> Tensor {
+    let data = biased(b, 1)
+    for p in 0..o.cin { axpy(mut data, w[p * o.cout..(p + 1) * o.cout], x.data[p]) }
+    Tensor { c: o.cout, h: 1, w: 1, data }
+}
+
+/// Adds one 3x3 plane convolution (padding 1) of `x` (`h` by `w`) into `out` (`ow` wide).
+priv fn plane3(mut out: [f32], ow: u64, x: [f32], h: u64, w: u64, k: [f32], stride: u64) {
+    let oh = out.len() / ow
+    for y in 0..oh {
+        for ky in 0..3u64 {
+            // The input row is y * stride + ky - 1; rows outside are zero padding.
+            let row = y * stride + ky
+            if row == 0 || row > h { continue }
+            let src = x[(row - 1) * w..row * w]
+            for kx in 0..3u64 {
+                let first: u64 = if kx == 0 { 1 } else { 0 }
+                let last = std.num.min(ow, if w >= kx { (w - kx) / stride + 1 } else { 0 })
+                if last <= first { continue }
+                let from = first * stride + kx - 1
+                let f = k[ky * 3 + kx]
+                let at = y * ow + first
+                if stride == 1 {
+                    axpy(mut out[at..at + last - first], src[from..from + last - first], f)
+                } else {
+                    for i in 0..last - first { out[at + i] += f * src[from + i * stride] }
+                }
+            }
+        }
+    }
+}
+
+priv fn conv3(o: Op, w: [f32], b: [f32], x: Tensor) -> Tensor {
+    let oh = (x.h - 1) / o.stride + 1
+    let ow = (x.w - 1) / o.stride + 1
+    let n = oh * ow
+    let m = x.h * x.w
+    let data = biased(b, n)
+    for i in 0..o.cout {
+        for p in 0..o.cin {
+            let k = (i * o.cin + p) * 9
+            plane3(mut data.items.slice_mut(i * n, (i + 1) * n), ow, x.data.view_of()[p * m..(p + 1) * m], x.h, x.w, w[k..k + 9], o.stride)
+        }
+    }
+    Tensor { c: o.cout, h: oh, w: ow, data }
+}
+
+priv fn depthwise3(o: Op, w: [f32], b: [f32], x: Tensor) -> Tensor {
+    let oh = (x.h - 1) / o.stride + 1
+    let ow = (x.w - 1) / o.stride + 1
+    let n = oh * ow
+    let m = x.h * x.w
+    let data = biased(b, n)
+    for i in 0..o.cin {
+        plane3(mut data.items.slice_mut(i * n, (i + 1) * n), ow, x.data.view_of()[i * m..(i + 1) * m], x.h, x.w, w[i * 9..i * 9 + 9], o.stride)
+    }
+    Tensor { c: o.cin, h: oh, w: ow, data }
+}
+
+priv fn pool2(x: Tensor) -> Tensor {
+    let oh = x.h / 2
+    let ow = x.w / 2
+    let data: Vec<f32> = Vec.with_capacity(x.c * oh * ow)
+    for c in 0..x.c {
+        for i in 0..oh {
+            let r = (c * x.h + i * 2) * x.w
+            for j in 0..ow {
+                let a = r + j * 2
+                let top = std.num.max(x.data[a], x.data[a + 1])
+                let low = std.num.max(x.data[a + x.w], x.data[a + x.w + 1])
+                data.push(std.num.max(top, low))
+            }
+        }
+    }
+    Tensor { c: x.c, h: oh, w: ow, data }
+}
+
+/// Nearest-neighbour doubling.
+priv fn up2(x: Tensor) -> Tensor {
+    let data: Vec<f32> = Vec.with_capacity(x.c * x.h * x.w * 4)
+    for c in 0..x.c {
+        for i in 0..x.h * 2 {
+            let r = (c * x.h + i / 2) * x.w
+            for j in 0..x.w * 2 { data.push(x.data[r + j / 2]) }
+        }
+    }
+    Tensor { c: x.c, h: x.h * 2, w: x.w * 2, data }
+}

@@ -1,0 +1,103 @@
+namespace kindred
+
+priv fn parses(uid: u32, bytes: [u8]) -> bool { try { let _ = parse_faces(uid, bytes)?; true } catch { Refused { .. } => false } }
+
+priv fn one(name: str) -> Vec<Enrolled> { [Enrolled { name: name.clone(), embedding: axis(5) }] }
+
+test "a face file survives a round trip" {
+    let back = parse_faces(1000, faces_bytes(1000, one("me")))?
+    assert back.len() == 1 && back[0].name == "me"
+    assert matches(back[0].embedding, axis(5), 0.99)
+}
+
+test "damaged or foreign face files are refused" {
+    let good = faces_bytes(1000, one("me"))
+    assert parses(1000, good)
+    assert !parses(1001, good)
+    assert !parses(1000, [])
+    assert !parses(1000, good.slice(0, good.len() - 1))
+    // Any single damaged byte is caught.
+    for at in 0..good.len() {
+        let bad = good.clone()
+        bad[at] = bad[at] ^ 0x01
+        assert !parses(1000, bad)
+    }
+    // With a correct checksum: magic, version, count, name padding, and an embedding that is no
+    // longer unit length are still refused.
+    let body = good.slice(0, good.len() - 4)
+    assert parses(1000, sealed(body))
+    for at in [0u64, 4, 12, 40, 16 + 32 + 5 * 4 + 3] {
+        let bad = body.clone()
+        bad[at] = bad[at] ^ 0x41
+        assert !parses(1000, sealed(bad))
+    }
+    let twice = one("me")
+    twice.push(Enrolled { name: "me", embedding: axis(6) })
+    assert !parses(1000, faces_bytes(1000, twice))
+}
+
+test "face names cannot carry paths or control characters" {
+    assert valid_face_name("me-2")
+    for bad in ["", "Me", "../x", "a/b", "a b", "a\n", "0123456789012345678901234567890123"] { assert !valid_face_name(bad) }
+}
+
+test "samples must be enough and agree" {
+    let same: Vec<Vec<f32>> = []
+    for _i in 0..ENROLL_SAMPLES { same.push(axis(1)) }
+    assert matches(combine(same)?, axis(1), 0.99)
+    let few = try combine([axis(1), axis(1)])
+    assert few.is_err()
+    same[3] = axis(2)
+    let mixed = try combine(same)
+    assert mixed.is_err()
+    same[3] = [1.0]
+    let short = try combine(same)
+    assert short.is_err()
+}
+
+test "adding, listing and removing faces" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        assert load_faces("/s", 7)?.len() == 0
+        add_face("/s", 7, "me", axis(1))?
+        add_face("/s", 7, "glasses", axis(2))?
+        let faces = load_faces("/s", 7)?
+        assert faces.len() == 2 && any_match(faces, axis(2), 0.5) && !any_match(faces, axis(3), 0.5)
+        assert load_faces("/s", 8)?.len() == 0
+        let again = try { add_face("/s", 7, "me", axis(3))?; false } catch { Refused { .. } => true, std.sys.IoError { .. } => false }
+        assert again
+        remove_face("/s", 7, "me")?
+        assert !any_match(load_faces("/s", 7)?, axis(1), 0.5)
+        let gone = try { remove_face("/s", 7, "me")?; false } catch { Refused { .. } => true, std.sys.IoError { .. } => false }
+        assert gone
+    }
+}
+
+test "no enrolled faces never match" {
+    assert !any_match([], axis(1), 0.1)
+}
+
+test "an even mix of two people is not one face" {
+    let mix: Vec<Vec<f32>> = []
+    for i in 0..ENROLL_SAMPLES { mix.push(axis(i % 2 + 1)) }
+    let r = try combine(mix)
+    assert r.is_err()
+}
+
+test "only complete commands are accepted" {
+    assert parse_face_command(["enroll", "/s", "me"]) == .Some(.Enroll { store: "/s", name: "me", from: .None })
+    assert parse_face_command(["enroll", "/s", "me", "--from", "p"]) == .Some(.Enroll { store: "/s", name: "me", from: .Some("p") })
+    assert parse_face_command(["test", "/s"]) == .Some(.Test { store: "/s", from: .None })
+    assert parse_face_command(["test", "/s", "--from", "p"]) == .Some(.Test { store: "/s", from: .Some("p") })
+    assert parse_face_command(["enroll", "/s", "--from"]) == .None
+    assert parse_face_command(["enroll", "/s", "--from", "p"]) == .None
+    assert parse_face_command(["enroll", "/s", "me", "--from"]) == .None
+    assert parse_face_command(["enroll", "/s", "me", "--from", "../p"]) == .None
+    assert parse_face_command(["enroll", "/s", "me", "--from", "--from"]) == .None
+    assert parse_face_command(["test", "/s", "--from"]) == .None
+    assert parse_face_command(["test", "--from", "p"]) == .None
+    assert parse_face_command(["list", "/s", "--from", "p"]) == .None
+    assert parse_face_command(["remove", "/s"]) == .None
+    assert parse_face_command([]) == .None
+    assert !valid_face_name("--from")
+}

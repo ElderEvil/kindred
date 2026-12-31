@@ -1,0 +1,50 @@
+/// Brightness statistics and PGM output for 8-bit frames.
+namespace kindred
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Stats {
+    pub min: u8,
+    pub max: u8,
+    pub mean_milli: u64,
+    /// Pixels at 250 or above, in thousandths.
+    pub saturated_milli: u64,
+}
+
+/// Brightness summary of a frame. An empty frame is all zeros.
+pub fn stats(pixels: [u8]) -> Stats {
+    if pixels.len() == 0 { return Stats { min: 0, max: 0, mean_milli: 0, saturated_milli: 0 } }
+    let min: u8 = 255
+    let max: u8 = 0
+    let sum: u64 = 0
+    let saturated: u64 = 0
+    for p in pixels {
+        if p < min { min = p }
+        if p > max { max = p }
+        sum += p.to_u64()
+        if p >= 250 { saturated += 1 }
+    }
+    let n = pixels.len()
+    Stats { min, max, mean_milli: sum * 1000 / n, saturated_milli: saturated * 1000 / n }
+}
+
+/// A binary PGM file holding `pixels`.
+pub fn pgm(pixels: [u8], width: u32, height: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(pixels.len() + 32)
+    out.push_str("P5\n$width $height\n255\n")
+    out.push_bytes(pixels)
+    out
+}
+
+test "stats of a small frame" {
+    assert stats([10, 20, 60]) == Stats { min: 10, max: 60, mean_milli: 30000, saturated_milli: 0 }
+    assert stats([249, 250, 255, 0]).saturated_milli == 500
+}
+
+test "stats of an empty frame" {
+    assert stats([]) == Stats { min: 0, max: 0, mean_milli: 0, saturated_milli: 0 }
+}
+
+test "pgm has a header and every pixel" {
+    let b = pgm([65, 66, 67, 68], 2, 2)
+    assert b.to_str()? == "P5\n2 2\n255\nABCD"
+}

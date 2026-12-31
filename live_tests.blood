@@ -1,0 +1,113 @@
+/// The real camera layer on a pretend driver.
+namespace kindred
+
+/// What the driver does for each frame, over and over: 'l' lit frame, 'd' dark frame, 's' lit frame
+/// stamped 60 s ago, 't' nothing until the timeout, 'x' unplugged.
+priv service Driver {
+    fn plays(script: str)
+    /// Cameras opened minus closed, and closes of something not open.
+    fn open_now() -> i64
+    fn bad_closes() -> u64
+    fn opens() -> u64
+}
+
+priv layer FakeCam(script: std.cell.Cell<u64>): Device, Driver needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    let at: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let now_open: std.cell.Cell<i64> = std.cell.Cell.new(0i64)
+    let opened: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let bad: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    // Up to eight steps, one byte each.
+    fn plays(s: str) {
+        let packed: u64 = 0
+        for i in 0..s.len() { packed = packed | (s.byte(i).to_u64() << (8 * i)) }
+        script.set(packed)
+        at.set(0)
+    }
+    fn open_now() -> i64 { now_open.get() }
+    fn bad_closes() -> u64 { bad.get() }
+    fn opens() -> u64 { opened.get() }
+    fn start() -> u64 fails { CamError } {
+        now_open.set(now_open.get() + 1)
+        opened.set(opened.get() + 1)
+        77
+    }
+    fn frame(handle: u64, timeout_ms: i32) -> Frame fails { CamError } {
+        if handle != 77 || now_open.get() != 1 { fail CamError { code: 9 } }
+        let i = at.get()
+        let len: u64 = 0
+        while len < 8 && (script.get() >> (8 * len)) & 255 != 0 { len += 1 }
+        let act = (script.get() >> (8 * (i % len))) & 255
+        at.set(i + 1)
+        if act == 120 { fail CamError { code: 19 } }
+        if act == 116 {
+            std.sys.Clock.Test.advance(std.time.millis(timeout_ms.to_i64()))
+            fail CamError { code: ETIMEDOUT }
+        }
+        std.sys.Clock.Test.advance(std.time.millis(33))
+        let time_us = std.sys.Clock.now() / 1000 - (if act == 115 { 60000000 } else { 0 })
+        let shade: u8 = if act == 100 { 2 } else { 120 }
+        Frame { width: 340, height: 340, pixels: Vec.filled(115600, shade), sequence: i.to_u32(), time_us }
+    }
+    fn stop(handle: u64) {
+        if handle == 77 && now_open.get() == 1 { now_open.set(0) } else { bad.set(bad.get() + 1) }
+    }
+}
+
+/// Every lit frame shows the enrolled face. A dark one reaching this point is a fault.
+priv layer SeesMe: Gaze {
+    fn see(pixels: [u8], width: u32, height: u32) -> Sight fails { BadModel } {
+        if pixels[0] != 120 || width != 340 || height != 340 { fail BadModel { at: 1 } }
+        .Person(axis(5))
+    }
+}
+
+priv layer Anyone: Asker {
+    fn gone(c: Client) -> bool { c.conn == 0 }
+    fn allowed(c: Client, uid: u32) -> bool { uid == 1000 && c.conn >= 0 }
+}
+
+priv fn filmed(script: str, late_ms: i64) -> Verdict needs { Eye, Asker, Driver, std.sys.Clock, std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.millis(100000))
+    Driver.plays(script)
+    let received = std.sys.Clock.now()
+    std.sys.Clock.Test.advance(std.time.millis(late_ms))
+    let o = judge(one("me"), Client { listener: 3, conn: 7 }, VerifyRequest { uid: 1000, wait_ms: 1000, nonce: [0; 16] }, received)
+    assert Driver.open_now() == 0
+    assert Driver.bad_closes() == 0
+    o.verdict
+}
+
+test "the camera layer on lit, dark, late and missing frames" {
+    provide { std.sys.Clock.Test, FakeCam(std.cell.Cell.new(0u64)), SeesMe, Lens, Anyone } {
+        assert filmed("l", 0) == .Match
+        assert filmed("dl", 0) == .Match
+        assert filmed("d", 0) == .Unavailable
+        assert filmed("s", 0) == .Unavailable
+        assert filmed("sl", 0) == .Match
+        assert filmed("ttl", 0) == .Match
+        assert filmed("t", 0) == .Unavailable
+        assert filmed("dx", 0) == .Unavailable
+    }
+}
+
+test "the camera stays off when the time is already up" {
+    provide { std.sys.Clock.Test, FakeCam(std.cell.Cell.new(0u64)), SeesMe, Lens, Anyone } {
+        assert filmed("l", 850) == .Unavailable
+        assert Driver.opens() == 0
+        assert filmed("l", 700) == .Match
+        assert Driver.opens() == 1
+    }
+}
+
+test "the camera layer opens once and closes once" {
+    provide { std.sys.Clock.Test, FakeCam(std.cell.Cell.new(0u64)), SeesMe, Lens, Anyone } {
+        Eye.close()
+        Eye.open()?
+        assert (try Eye.open()) is .Err(_)
+        assert Driver.opens() == 1
+        Eye.close()
+        Eye.close()
+        assert Driver.open_now() == 0
+        assert Driver.bad_closes() == 0
+    }
+}

@@ -1,0 +1,182 @@
+/// Measures how another person scores against an enrolled one. Prints scores only: no image and
+/// no face data of the other person is ever written.
+namespace kindred
+
+/// Time to take up a pose, then time measured.
+priv const SETTLE_NS: u64 = 1500000000
+priv const POSE_NS: u64 = 5000000000
+
+/// Scores of one template against several faces, and how many `matches` really accepts.
+priv struct Scores { milli: Vec<i64>, accepted: u64 }
+
+priv fn note(mut s: Scores, template: [f32], e: [f32]) {
+    let dot: f32 = 0.0
+    for i in 0..EMBEDDING { dot += template[i] * e[i] }
+    // Thousandths, for printing only.
+    s.milli.push((dot * 1000.0).to_i64())
+    if matches(template, e, THRESHOLD) { s.accepted += 1 }
+}
+
+@derive(Copy)
+priv struct Tally { frames: u64, none: u64, several: u64 }
+
+/// The median of an even count is the mean of the middle two.
+priv fn line(label: str, scores: Scores) -> str {
+    let s = scores.milli.clone()
+    if s.len() == 0 { return "$label: no scores\n" }
+    s.sort()
+    let median = (s[(s.len() - 1) / 2] + s[s.len() / 2]) / 2
+    "$label: n=${s.len()} min=${s[0]} median=$median max=${s[s.len() - 1]} accepted=${scores.accepted}\n"
+}
+
+/// Average brightness inside a face box, in tenths.
+priv fn box_tenths(pixels: [u8], f: Face) -> i64 {
+    let w = BRIO.width.to_i64()
+    let h = BRIO.height.to_i64()
+    let sum: i64 = 0
+    let n: i64 = 0
+    for y in std.num.max(f.y.to_i64(), 0)..std.num.min((f.y + f.h).to_i64(), h) {
+        for x in std.num.max(f.x.to_i64(), 0)..std.num.min((f.x + f.w).to_i64(), w) {
+            sum += pixels[(y * w + x).to_u64()].to_i64()
+            n += 1
+        }
+    }
+    if n == 0 { 0 } else { sum * 10 / n }
+}
+
+/// One line per lit frame for something held up to the camera: where each face is, its score, and
+/// how bright that spot is with the emitter on and in the dark frame before. Skin only shines when
+/// lit; a screen gives its own light. Position and size tell a held picture from a person behind.
+priv fn trace(prefix: str, from: str) needs { CamSys, std.sys.Fs, std.sys.Stdio } fails { CamError, BadModel, Refused, std.sys.IoError } {
+    let nets = load_nets("models")?
+    let me = combine(gather_saved(nets, prefix, ENROLL_SAMPLES, [])?)?
+    let c: Option<u64> = .None
+    if from.len() == 0 {
+        let Camera { handle, .. } = find_camera(BRIO)?
+        c = .Some(handle)
+    }
+    defer stop(c)
+    let start = std.perf.now_ns()
+    let dark: Vec<u8> = []
+    let dark_sequence: u32 = 0
+    let n: u64 = 0
+    loop {
+        let pixels: Vec<u8> = []
+        if c is .Some(handle) {
+            if std.perf.now_ns() - start >= SETTLE_NS + POSE_NS { return }
+            let f = next_frame(handle, BRIO, 1000)?
+            if stats(f.pixels).mean_milli < LIT_MEAN_MILLI {
+                dark = f.pixels.clone()
+                dark_sequence = f.sequence
+                continue
+            }
+            if std.perf.now_ns() - start < SETTLE_NS { continue }
+            pixels = f.pixels.clone()
+            // Only the frame right before is comparable.
+            if f.sequence != dark_sequence + 1 { dark = [] }
+        } else {
+            if n == FRAMES_PER_POSE { return }
+            pixels = saved_frame("captures/$from-1-${n + 1}.pgm")?
+        }
+        n += 1
+        let w = BRIO.width.to_u64()
+        let h = BRIO.height.to_u64()
+        let faces = detect(nets.yunet, pixels, w, h, DETECT)?
+        if faces.len() == 0 { 
+            // Whether anything is there at all: brightness of the middle of the picture.
+            let middle = Face { x: 110.0, y: 110.0, w: 120.0, h: 120.0, marks: [0.0; 10], score: 0.0 }
+            let unlit = if dark.len() == pixels.len() { "${box_tenths(dark, middle)}" } else { "none" }
+            std.sys.Stdio.write_out("frame $n: no face, middle lit=${box_tenths(pixels, middle)} dark=$unlit\n")?
+        }
+        for f in faces {
+            let s = Scores { milli: [], accepted: 0 }
+            note(mut s, me, embed(nets.sface, align(pixels, w, h, f)?)?)
+            let unlit = if dark.len() == pixels.len() { "${box_tenths(dark, f)}" } else { "none" }
+            std.sys.Stdio.write_out("frame $n: faces=${faces.len()} x=${(f.x + f.w / 2.0).to_i64()} y=${(f.y + f.h / 2.0).to_i64()} width=${f.w.to_i64()} score=${s.milli[0]} lit=${box_tenths(pixels, f)} dark=$unlit accepted=${s.accepted}\n")?
+        }
+    }
+}
+
+/// One pose from the camera, or its saved frames when `from` is given.
+priv fn watch_pose(nets: Nets, c: Option<u64>, from: str, pose: u64, mut t: Tally, mut got: Vec<Vec<f32>>) needs { CamSys, std.sys.Fs } fails { CamError, BadModel, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let n: u64 = 0
+    loop {
+        let pixels: Vec<u8> = []
+        if c is .Some(handle) {
+            if std.perf.now_ns() - start >= SETTLE_NS + POSE_NS { return }
+            let f = next_frame(handle, BRIO, 1000)?
+            if std.perf.now_ns() - start < SETTLE_NS || stats(f.pixels).mean_milli < LIT_MEAN_MILLI { continue }
+            pixels = f.pixels.clone()
+        } else {
+            if n == FRAMES_PER_POSE { return }
+            n += 1
+            pixels = saved_frame("captures/$from-$pose-$n.pgm")?
+        }
+        t.frames += 1
+        let found = only_face(nets, pixels, BRIO.width, BRIO.height) catch {
+            Refused { .. } => { t.several += 1; continue },
+            _ => ?
+        }
+        if found is .Some(e) { got.push(e.clone()) } else { t.none += 1 }
+    }
+}
+
+/// `together`: one pose, for two people or for a picture held up. Otherwise the other person alone, five poses.
+priv fn people(prefix: str, together: bool, from: str) needs { CamSys, std.sys.Fs, std.sys.Stdio } fails { CamError, BadModel, Refused, std.sys.IoError } {
+    let nets = load_nets("models")?
+    let me = combine(gather_saved(nets, prefix, ENROLL_SAMPLES, [])?)?
+    let c: Option<u64> = .None
+    if from.len() == 0 {
+        let Camera { handle, .. } = find_camera(BRIO)?
+        c = .Some(handle)
+    }
+    defer stop(c)
+    measure(nets, c, from, me, together)?
+}
+
+priv fn stop(c: Option<u64>) needs { CamSys } { if c is .Some(handle) { let _ = CamSys.close(handle) } }
+
+priv fn measure(nets: Nets, c: Option<u64>, from: str, me: [f32], together: bool) needs { CamSys, std.sys.Fs, std.sys.Stdio } fails { CamError, BadModel, std.sys.IoError } {
+    let t = Tally { frames: 0, none: 0, several: 0 }
+    let to_me = Scores { milli: [], accepted: 0 }
+    let to_self = Scores { milli: [], accepted: 0 }
+    let own: Vec<f32> = []
+    for p in 0..(if together { 1u64 } else { POSES.len() }) {
+        std.sys.Stdio.write_out(if together { "  hold still\n" } else { "  ${p + 1} of ${POSES.len()}: ${POSES[p]}\n" })?
+        let got: Vec<Vec<f32>> = []
+        watch_pose(nets, c, from, p + 1, mut t, mut got)?
+        let here = Scores { milli: [], accepted: 0 }
+        for e in got {
+            note(mut here, me, e)
+            note(mut to_me, me, e)
+        }
+        // The other person's own template, from the first pose. Kept in memory only.
+        if !together && p == 0 {
+            let first: Vec<Vec<f32>> = []
+            for i in 0..std.num.min(got.len(), ENROLL_SAMPLES) { first.push(got[i].clone()) }
+            own = combine(first) catch { Refused { .. } => [] }
+            if own.len() == 0 { std.sys.Stdio.write_out("    (first pose too uneven to compare them with themselves)\n")? }
+        } else if own.len() == EMBEDDING { for e in got { note(mut to_self, own, e) } }
+        std.sys.Stdio.write_out(line("    against the enrolled face", here))?
+    }
+    std.sys.Stdio.write_out("frames=${t.frames} one_face=${to_me.milli.len()} no_face=${t.none} several_faces=${t.several}\n")?
+    std.sys.Stdio.write_out(line("TOTAL against the enrolled face", to_me))?
+    if !together { std.sys.Stdio.write_out(line("TOTAL against their own first pose", to_self))? }
+}
+
+/// Handles `people alone|together|trace PREFIX [--from OTHER]`. `None` for anything else.
+pub fn people_command(a: [str]) -> Option<u8> needs { CamSys, std.sys.Fs, std.sys.Stdio } {
+    let replay = a.len() == 5 && a[3] == "--from" && valid_name("${a[4]}.pgm")
+    if !(a.len() == 3 || replay) || a[0] != "people" || !(a[1] == "alone" || a[1] == "together" || a[1] == "trace") || !valid_name("${a[2]}.pgm") { return .None }
+    let code: u8 = try {
+        let from = if replay { a[4].clone() } else { "" }
+        if a[1] == "trace" { trace(a[2], from)? } else { people(a[2], a[1] == "together", from)? }
+        0
+    } catch {
+        CamError { code } => { std.sys.Stdio.eprintln("camera error: errno $code"); 1 },
+        BadModel { .. } | std.sys.IoError { .. } => { std.sys.Stdio.eprintln("a model or image file is missing or damaged"); 1 },
+        Refused { why } => { std.sys.Stdio.eprintln(why); 1 },
+    }
+    .Some(code)
+}

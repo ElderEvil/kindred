@@ -1,0 +1,75 @@
+/// The daemon's real eyes, session check and face store.
+namespace kindred
+
+/// Longest wait for one frame. Between frames the daemon notices that a client left.
+priv const FRAME_WAIT_MS: u64 = 200
+
+/// Turns pixels into a sight. Separate from the camera so each can be tested without the other.
+pub service Gaze {
+    fn see(pixels: [u8], width: u32, height: u32) -> Sight fails { BadModel }
+}
+
+pub layer Networks(move nets: Nets): Gaze {
+    fn see(pixels: [u8], width: u32, height: u32) -> Sight fails { BadModel } {
+        let found = only_face(nets, pixels, width, height) catch { Refused { .. } => return .Several, _ => ? }
+        if found is .Some(e) { .Person(e.clone()) } else { .Nobody }
+    }
+}
+
+/// The pinned camera behind an interface tests can replace.
+pub service Device {
+    fn start() -> u64 fails { CamError }
+    fn frame(handle: u64, timeout_ms: i32) -> Frame fails { CamError }
+    fn stop(handle: u64)
+}
+
+/// The camera chosen at setup, looked up each time so that a new choice counts at once.
+pub layer Chosen(store: str): Device needs { CamSys, std.sys.Fs } {
+    let current: std.cell.Cell<CameraId> = std.cell.Cell.new(BRIO)
+    fn start() -> u64 fails { CamError } {
+        let .Some(id) = load_camera(store) else { fail CamError { code: 19 } }
+        let Camera { handle, .. } = find_camera(id)?
+        current.set(id)
+        handle
+    }
+    fn frame(handle: u64, timeout_ms: i32) -> Frame fails { CamError } { next_frame(handle, current.get(), timeout_ms)? }
+    fn stop(handle: u64) { let _ = CamSys.close(handle) }
+}
+
+/// The IR camera. On only between `open` and `close`.
+pub layer Lens: Eye needs { Gaze, Device, std.sys.Clock } {
+    let handle: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    fn open() fails { CamError } {
+        if handle.get() != 0 { fail CamError { code: 16 } }
+        handle.set(Device.start()?)
+    }
+    fn look(until_ns: u64) -> Option<Shot> fails { CamError, BadModel } {
+        let now = std.sys.Clock.now()
+        if now >= until_ns { return .None }
+        let wait = std.num.min((until_ns - now) / 1000000 + 1, FRAME_WAIT_MS)
+        let f = Device.frame(handle.get(), wait.to_i32()) catch {
+            CamError { code } => if code == ETIMEDOUT { return .None } else { fail CamError { code } },
+        }
+        // The emitter lights every other frame. The dark ones show nothing.
+        if stats(f.pixels).mean_milli < LIT_MEAN_MILLI { return .None }
+        .Some(Shot { taken_ns: f.time_us * 1000, sight: Gaze.see(f.pixels, f.width, f.height)? })
+    }
+    fn close() {
+        if handle.get() == 0 { return }
+        Device.stop(handle.get())
+        handle.set(0)
+    }
+}
+
+/// logind's answer about the process on the other end.
+pub layer Desk: Asker needs { SrvSys } {
+    fn gone(c: Client) -> bool {
+        turn_away(c.listener)
+        SrvSys.gone(c.conn) != 0
+    }
+    fn allowed(c: Client, uid: u32) -> bool { SrvSys.allowed(c.conn, uid) == 1 }
+}
+
+pub layer Shelf(store: str): Roll needs { std.sys.Fs } {
+    fn faces(uid: u32) -> Vec<Enrolled> fails { Refused, std.sys.IoError } { load_faces(store, uid)? }
+}

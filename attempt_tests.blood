@@ -1,0 +1,242 @@
+namespace kindred
+
+/// One scripted `look`: how long it takes, what it shows, and how old the frame is on arrival.
+@derive(Copy)
+priv struct Step { ms: u64, sees: u64, age_ms: i64 }
+
+priv const NOBODY: u64 = 0
+priv const SEVERAL: u64 = 1
+priv const ME: u64 = 2
+priv const OTHER: u64 = 3
+priv const NOTHING: u64 = 4
+priv const BROKEN: u64 = 5
+priv const FOREVER: u64 = 1000000
+
+/// The tests' hold on `Script`.
+priv service Stage {
+    /// Plays `first`, then `rest` over and over, moving the test clock. The client leaves after
+    /// `gone_ms` and the session stops being allowed after `denied_ms`.
+    fn set(first: Step, rest: Step, gone_ms: u64, denied_ms: u64)
+    /// Closing the camera takes this long.
+    fn slow_close(ms: u64)
+    /// The camera was closed as often as it was opened.
+    fn balanced() -> bool
+}
+
+priv layer Script: Eye, Asker, Stage needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    let first: std.cell.Cell<Step> = std.cell.Cell.new(Step { ms: 0, sees: 0, age_ms: 0 })
+    let rest: std.cell.Cell<Step> = std.cell.Cell.new(Step { ms: 0, sees: 0, age_ms: 0 })
+    let looks: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let open_now: std.cell.Cell<i64> = std.cell.Cell.new(0i64)
+    let close_ms: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let gone_at: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let denied_at: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    fn set(a: Step, b: Step, gone_ms: u64, denied_ms: u64) {
+        first.set(a)
+        rest.set(b)
+        looks.set(0)
+        gone_at.set(std.sys.Clock.now() + gone_ms * 1000000)
+        denied_at.set(std.sys.Clock.now() + denied_ms * 1000000)
+    }
+    fn slow_close(ms: u64) { close_ms.set(ms) }
+    fn balanced() -> bool { open_now.get() == 0 }
+    fn open() fails { CamError } { open_now.set(open_now.get() + 1) }
+    fn look(until_ns: u64) -> Option<Shot> fails { CamError, BadModel } {
+        let _ = until_ns
+        let s = if looks.get() == 0 { first.get() } else { rest.get() }
+        looks.set(looks.get() + 1)
+        std.sys.Clock.Test.advance(std.time.millis(s.ms.to_i64()))
+        let taken_ns = (std.sys.Clock.now().to_i64() - s.age_ms * 1000000).to_u64()
+        match s.sees {
+            0 => .Some(Shot { taken_ns, sight: .Nobody }),
+            1 => .Some(Shot { taken_ns, sight: .Several }),
+            2 => .Some(Shot { taken_ns, sight: .Person(axis(5)) }),
+            3 => .Some(Shot { taken_ns, sight: .Person(axis(6)) }),
+            4 => .None,
+            _ => fail CamError { code: 19 },
+        }
+    }
+    fn close() {
+        std.sys.Clock.Test.advance(std.time.millis(close_ms.get().to_i64()))
+        open_now.set(open_now.get() - 1)
+    }
+    fn gone(c: Client) -> bool { c.conn != 7 || std.sys.Clock.now() >= gone_at.get() }
+    fn allowed(c: Client, uid: u32) -> bool { c.conn == 7 && uid == 1000 && std.sys.Clock.now() < denied_at.get() }
+}
+
+/// Runs one attempt with one second allowed.
+priv fn play(first: Step, rest: Step, gone_ms: u64, denied_ms: u64) -> Outcome needs { Eye, Asker, Stage, std.sys.Clock, std.sys.Clock.TestControl } {
+    // Far enough from zero that "before the request" exists.
+    std.sys.Clock.Test.advance(std.time.millis(50000))
+    Stage.set(first, rest, gone_ms, denied_ms)
+    let r = VerifyRequest { uid: 1000, wait_ms: 1000, nonce: [0; 16] }
+    let o = judge(one("me"), Client { listener: 3, conn: 7 }, r, std.sys.Clock.now())
+    assert Stage.balanced()
+    o
+}
+
+priv fn beat(ms: u64, sees: u64) -> Step { Step { ms, sees, age_ms: 0 } }
+
+test "the enrolled face matches" {
+    provide { std.sys.Clock.Test, Script } {
+        assert play(beat(100, NOBODY), beat(100, ME), FOREVER, FOREVER) == Outcome { verdict: .Match, counted: false }
+    }
+}
+
+test "another face, or nobody, is no match and counts" {
+    provide { std.sys.Clock.Test, Script } {
+        assert play(beat(100, OTHER), beat(100, OTHER), FOREVER, FOREVER) == Outcome { verdict: .NoMatch, counted: true }
+        assert play(beat(100, NOBODY), beat(100, NOBODY), FOREVER, FOREVER) == Outcome { verdict: .NoMatch, counted: true }
+    }
+}
+
+test "two faces are refused even if one could match" {
+    provide { std.sys.Clock.Test, Script } {
+        assert play(beat(100, SEVERAL), beat(100, ME), FOREVER, FOREVER) == Outcome { verdict: .Refused, counted: true }
+    }
+}
+
+test "a match just in time counts, one at the deadline does not" {
+    provide { std.sys.Clock.Test, Script } {
+        assert play(beat(849, ME), beat(849, ME), FOREVER, FOREVER).verdict == .Match
+        assert play(beat(850, ME), beat(850, ME), FOREVER, FOREVER) == Outcome { verdict: .NoMatch, counted: true }
+    }
+}
+
+test "frames from before the request are ignored" {
+    provide { std.sys.Clock.Test, Script } {
+        let old = Step { ms: 100, sees: ME, age_ms: 101 }
+        assert play(old, beat(100, NOTHING), FOREVER, FOREVER) == Outcome { verdict: .Unavailable, counted: false }
+        let same = Step { ms: 100, sees: ME, age_ms: 100 }
+        assert play(same, beat(100, NOTHING), FOREVER, FOREVER).verdict == .Unavailable
+        let after = Step { ms: 100, sees: ME, age_ms: 99 }
+        assert play(after, after, FOREVER, FOREVER).verdict == .Match
+        let future = Step { ms: 100, sees: ME, age_ms: 0 - 1 }
+        assert play(future, future, FOREVER, FOREVER) == Outcome { verdict: .Unavailable, counted: false }
+    }
+}
+
+test "a client that left never gets a match" {
+    provide { std.sys.Clock.Test, Script } {
+        // Gone before the camera, between frames, and during the analysis of the matching frame.
+        assert play(beat(100, ME), beat(100, ME), 0, FOREVER) == Outcome { verdict: .Unavailable, counted: false }
+        assert play(beat(100, OTHER), beat(100, ME), 100, FOREVER) == Outcome { verdict: .Unavailable, counted: true }
+        assert play(beat(100, ME), beat(100, ME), 100, FOREVER) == Outcome { verdict: .Unavailable, counted: true }
+    }
+}
+
+test "a session that is not allowed, or stops being allowed, never gets a match" {
+    provide { std.sys.Clock.Test, Script } {
+        assert play(beat(100, ME), beat(100, ME), FOREVER, 0) == Outcome { verdict: .Refused, counted: false }
+        assert play(beat(100, ME), beat(100, ME), FOREVER, 100) == Outcome { verdict: .Refused, counted: true }
+    }
+}
+
+test "camera trouble is not the user's failure" {
+    provide { std.sys.Clock.Test, Script } {
+        assert play(beat(100, BROKEN), beat(100, BROKEN), FOREVER, FOREVER) == Outcome { verdict: .Unavailable, counted: false }
+        assert play(beat(100, NOTHING), beat(100, NOTHING), FOREVER, FOREVER) == Outcome { verdict: .Unavailable, counted: false }
+        assert play(beat(100, OTHER), beat(100, BROKEN), FOREVER, FOREVER) == Outcome { verdict: .Unavailable, counted: false }
+    }
+}
+
+priv const SECOND: u64 = 1000000000
+priv const MISS: Outcome = Outcome { verdict: .NoMatch, counted: true }
+
+test "five failures turn the face off for ten minutes, for that user only" {
+    let l = Limits.new()
+    for i in 0..5u64 {
+        assert l.admit(1000, i * SECOND)
+        l.settle(1000, i * SECOND, MISS)
+    }
+    assert !l.admit(1000, 5 * SECOND)
+    assert !l.admit(1000, 603 * SECOND)
+    assert l.admit(1001, 5 * SECOND)
+    assert l.admit(1000, 604 * SECOND)
+}
+
+test "a match clears failures, trouble does not add any, old ones expire" {
+    let l = Limits.new()
+    for i in 0..4u64 { l.settle(1000, i * SECOND, MISS) }
+    l.settle(1000, 4 * SECOND, Outcome { verdict: .Match, counted: false })
+    for i in 5..9u64 { l.settle(1000, i * SECOND, MISS) }
+    for i in 9..30u64 { l.settle(1000, i * SECOND, Outcome { verdict: .Unavailable, counted: false }) }
+    assert l.admit(1000, 30 * SECOND)
+    // The four failures are now more than ten minutes old, so one more is not a fifth.
+    l.settle(1000, 700 * SECOND, MISS)
+    assert l.admit(1000, 701 * SECOND)
+}
+
+test "at most ten starts a minute, however they end" {
+    let l = Limits.new()
+    for _i in 0..10u64 { assert l.admit(1000, SECOND) }
+    assert !l.admit(1000, 60 * SECOND)
+    assert l.admit(1000, 61 * SECOND)
+}
+
+test "tracking many users stays bounded and forgets only idle ones" {
+    let l = Limits.new()
+    for u in 0..64u32 { assert l.admit(u, SECOND) }
+    assert !l.admit(500, 2 * SECOND)
+    assert l.admit(500, 62 * SECOND)
+}
+
+test "the daemon decides before the client stops listening" {
+    assert decide_within_ms(5000) == 4850
+    assert decide_within_ms(1000) == 850
+    assert decide_within_ms(100) == 50
+    assert decide_within_ms(1) == 1
+}
+
+test "what happens while the camera closes still counts" {
+    provide { std.sys.Clock.Test, Script } {
+        Stage.slow_close(300)
+        assert play(beat(100, ME), beat(100, ME), FOREVER, FOREVER).verdict == .Match
+        assert play(beat(100, ME), beat(100, ME), 200, FOREVER).verdict == .Unavailable
+        assert play(beat(100, ME), beat(100, ME), FOREVER, 200).verdict == .Refused
+        assert play(beat(600, ME), beat(600, ME), FOREVER, FOREVER).verdict == .NoMatch
+    }
+}
+
+test "limits survive a restart and refuse a damaged file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/run")?
+        let none = load_limits("/run", 0)?
+        assert none.admit(1000, SECOND)
+        let l = Limits.new()
+        for i in 0..5u64 { l.settle(1000, i * SECOND, MISS) }
+        for _i in 0..10u64 { assert l.admit(1001, 5 * SECOND) }
+        l.settle(1001, 5 * SECOND, Outcome { verdict: .Unavailable, counted: false })
+        l.settle(1002, 5 * SECOND, MISS)
+        save_limits("/run", l)?
+        save_limits("/run", l)?
+        let back = load_limits("/run", 6 * SECOND)?
+        assert limits_bytes(back) == limits_bytes(l)
+        assert !back.admit(1000, 6 * SECOND)
+        assert !back.admit(1001, 6 * SECOND)
+        assert back.admit(1000, 604 * SECOND)
+        // Written before a clock that has since restarted: never a longer pause than usual.
+        let early = load_limits("/run", 0)?
+        assert !early.admit(1000, 599 * SECOND)
+        assert early.admit(1000, 600 * SECOND)
+        let bytes = limits_bytes(l)
+        for i in 0..bytes.len() {
+            let bad = bytes.clone()
+            bad[i] = bad[i] ^ 1
+            assert (try parse_limits(bad, 0)) is .Err(_)
+            assert (try parse_limits(bytes.slice(0, i), 0)) is .Err(_)
+        }
+    }
+}
+
+test "an attempt cut short by a restart is a failure" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/run")?
+        let l = Limits.new()
+        for i in 0..4u64 { l.settle(1000, i * SECOND, MISS) }
+        assert l.admit(1000, 5 * SECOND)
+        save_limits("/run", l)?
+        let back = load_limits("/run", 6 * SECOND)?
+        assert !back.admit(1000, 7 * SECOND)
+    }
+}

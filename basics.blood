@@ -1,0 +1,41 @@
+/// Small things the camera, model and store code share.
+namespace kindred
+
+/// Below this the frame is unlit (dark frames measured under 2000), reported as ENODATA.
+priv const LIT_MEAN_MILLI: u64 = 10000
+
+/// The next frame the emitter lit, or ETIMEDOUT once the monotonic clock passes `until_ns`.
+priv fn next_lit(c: Camera, until_ns: u64) -> Frame needs { CamSys } fails { CamError } {
+    loop {
+        let now = std.perf.now_ns()
+        if now >= until_ns { fail CamError { code: ETIMEDOUT } }
+        let left_ms = std.num.min((until_ns - now) / 1000000 + 1, 1000)
+        let f = c.next(left_ms.to_i32())?
+        if stats(f.pixels).mean_milli >= LIT_MEAN_MILLI && std.perf.now_ns() < until_ns { return f }
+    }
+}
+
+priv const ETIMEDOUT: i32 = 110
+
+/// Reads a whole file of at most `max` bytes, checking the size before allocating.
+priv fn load(path: str, max: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { BadModel, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let into = std.bytes.Bytes.new()
+    let got = try read_capped(fd, max, mut into)
+    let closed = try std.sys.Fs.close(move fd)
+    let fits = got?
+    closed?
+    if !fits { fail BadModel { at: max } }
+    into
+}
+
+priv fn read_capped(fd: std.os.Fd, max: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    if size > max { return false }
+    loop {
+        if into.len() == size { break true }
+        if std.sys.Fs.read_at(fd, into.len(), size - into.len(), mut into)? == 0 { break false }
+    }
+}
+
+priv const MODEL_BYTES: u64 = 64000000

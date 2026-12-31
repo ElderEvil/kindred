@@ -1,0 +1,207 @@
+/// Face detection, alignment and embedding on 8-bit grey images, following OpenCV's
+/// `FaceDetectorYN` and `FaceRecognizerSF` so reference results carry over.
+namespace kindred
+
+/// A detected face in image pixels. `marks` is x, y for each eye, the nose and the mouth corners.
+@derive(Copy)
+pub struct Face {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub score: f32,
+    pub marks: [f32; 10],
+}
+
+priv const CROP: u64 = 112
+priv const OVERLAP: f32 = 0.3
+priv const EMBEDDING: u64 = 128
+/// Where SFace expects the five marks in its 112x112 input.
+priv const TEMPLATE: [f32; 10] = [38.2946, 51.6963, 73.5318, 51.5014, 56.0252, 71.7366, 41.5493, 92.3655, 70.7299, 92.2041]
+
+/// Finds faces scoring at least `threshold`, best first, with overlapping duplicates removed.
+pub fn detect(yunet: Model, pixels: [u8], width: u64, height: u64, threshold: f32) -> Vec<Face> fails { BadModel } {
+    if !valid_image(pixels, width, height) || !(threshold > 0.0 && threshold <= 1.0) { fail BadModel { at: 0 } }
+    // The network halves its input five times, so pad right and bottom with black.
+    let pw = (width + 31) / 32 * 32
+    let ph = (height + 31) / 32 * 32
+    let plane: Vec<f32> = Vec.filled(pw * ph, 0.0)
+    for y in 0..height {
+        for x in 0..width { plane[y * pw + x] = pixels[y * width + x].to_f32() }
+    }
+    let out = yunet.run(grey_input(plane, ph, pw))?
+    if out.len() != 12 { fail BadModel { at: out.len() } }
+
+    let found: Vec<Face> = []
+    for level in 0..3u64 {
+        let step: u64 = if level == 0 { 8 } else if level == 1 { 16 } else { 32 }
+        let rows = ph / step
+        let cols = pw / step
+        let n = rows * cols
+        if out[level].data.len() != n || out[level + 3].data.len() != n || out[level + 6].data.len() != n * 4 || out[level + 9].data.len() != n * 10 {
+            fail BadModel { at: level }
+        }
+        let s = step.to_f32()
+        for i in 0..n {
+            let cls = out[level].data[i]
+            let obj = out[level + 3].data[i]
+            // A corrupt confidence is an error, not a face to skip: skipping could hide a second face.
+            if !finite(cls) || !finite(obj) { fail BadModel { at: level } }
+            let score = std.f32.sqrt(unit(cls) * unit(obj))
+            if score < threshold { continue }
+            let col = (i % cols).to_f32()
+            let row = (i / cols).to_f32()
+            let w = std.f32.exp(out[level + 6].data[n * 2 + i]) * s
+            let h = std.f32.exp(out[level + 6].data[n * 3 + i]) * s
+            let marks: [f32; 10] = [0.0; 10]
+            for k in 0..5u64 {
+                marks[k * 2] = (out[level + 9].data[n * k * 2 + i] + col) * s
+                marks[k * 2 + 1] = (out[level + 9].data[n * (k * 2 + 1) + i] + row) * s
+            }
+            let f = Face {
+                x: (col + out[level + 6].data[i]) * s - w / 2.0,
+                y: (row + out[level + 6].data[n + i]) * s - h / 2.0,
+                w,
+                h,
+                score,
+                marks,
+            }
+            if !sound(f) { fail BadModel { at: level } }
+            found.push(f)
+        }
+    }
+    found.sort_by({ a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } })
+    let kept: Vec<Face> = []
+    for f in found {
+        let fresh = true
+        for k in kept { if overlap(f, k) > OVERLAP { fresh = false } }
+        if fresh { kept.push(f) }
+    }
+    kept
+}
+
+priv fn valid_image(pixels: [u8], width: u64, height: u64) -> bool {
+    width > 0 && width <= MAX_SIDE && height > 0 && height <= MAX_SIDE && pixels.len() == width * height
+}
+
+/// Finite, with a positive size, and no coordinate absurdly far outside any image.
+priv fn sound(f: Face) -> bool {
+    for v in f.marks { if !in_reach(v) { return false } }
+    in_reach(f.x) && in_reach(f.y) && in_reach(f.w) && in_reach(f.h) && f.w > 0.0 && f.h > 0.0
+}
+
+/// NaN fails both comparisons.
+priv fn in_reach(v: f32) -> bool { v > -100000.0 && v < 100000.0 }
+
+/// The same grey plane as all three colour channels.
+priv fn grey_input(plane: [f32], h: u64, w: u64) -> Tensor {
+    let data: Vec<f32> = Vec.with_capacity(plane.len() * 3)
+    for _c in 0..3u64 { for v in plane { data.push(v) } }
+    Tensor { c: 3, h, w, data }
+}
+
+priv fn unit(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+/// Intersection over union.
+priv fn overlap(a: Face, b: Face) -> f32 {
+    let w = std.num.min(a.x + a.w, b.x + b.w) - std.num.max(a.x, b.x)
+    let h = std.num.min(a.y + a.h, b.y + b.h) - std.num.max(a.y, b.y)
+    if w <= 0.0 || h <= 0.0 { return 0.0 }
+    w * h / (a.w * a.h + b.w * b.h - w * h)
+}
+
+/// Rotates, scales and shifts the face so its marks land on SFace's template.
+/// Fails with `BadModel` when the marks are all in one place or not finite.
+pub fn align(pixels: [u8], width: u64, height: u64, f: Face) -> Vec<u8> fails { BadModel } {
+    if !valid_image(pixels, width, height) { fail BadModel { at: 0 } }
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let tx: f32 = 0.0
+    let ty: f32 = 0.0
+    for k in 0..5u64 {
+        sx += f.marks[k * 2] / 5.0
+        sy += f.marks[k * 2 + 1] / 5.0
+        tx += TEMPLATE[k * 2] / 5.0
+        ty += TEMPLATE[k * 2 + 1] / 5.0
+    }
+    // Least-squares similarity from crop to image: image = [a -b; b a] * (crop - t) + s.
+    // Fitted image to crop, as OpenCV does, then inverted.
+    let dot: f32 = 0.0
+    let cross: f32 = 0.0
+    let norm: f32 = 0.0
+    for k in 0..5u64 {
+        let px = f.marks[k * 2] - sx
+        let py = f.marks[k * 2 + 1] - sy
+        let qx = TEMPLATE[k * 2] - tx
+        let qy = TEMPLATE[k * 2 + 1] - ty
+        dot += px * qx + py * qy
+        cross += px * qy - py * qx
+        norm += px * px + py * py
+    }
+    let size = dot * dot + cross * cross
+    if !(norm > 1.0 && size > 0.0 && size < 1.0e18) { fail BadModel { at: 1 } }
+    let a = dot * norm / size
+    let b = 0.0 - cross * norm / size
+
+    let out: Vec<u8> = Vec.with_capacity(CROP * CROP)
+    for y in 0..CROP {
+        for x in 0..CROP {
+            let dx = x.to_f32() - tx
+            let dy = y.to_f32() - ty
+            out.push(sample(pixels, width, height, a * dx - b * dy + sx, b * dx + a * dy + sy))
+        }
+    }
+    out
+}
+
+/// Bilinear sample; everything outside the image is black.
+priv fn sample(pixels: [u8], width: u64, height: u64, x: f32, y: f32) -> u8 {
+    if !(x > -1.0 && y > -1.0 && x < width.to_f32() && y < height.to_f32()) { return 0 }
+    // Shifted by one so the cell index is never negative.
+    let cx = (x + 1.0).to_u64()
+    let cy = (y + 1.0).to_u64()
+    let fx = x + 1.0 - cx.to_f32()
+    let fy = y + 1.0 - cy.to_f32()
+    let top = pixel(pixels, width, height, cx, cy) * (1.0 - fx) + pixel(pixels, width, height, cx + 1, cy) * fx
+    let low = pixel(pixels, width, height, cx, cy + 1) * (1.0 - fx) + pixel(pixels, width, height, cx + 1, cy + 1) * fx
+    (top * (1.0 - fy) + low * fy + 0.5).to_u8()
+}
+
+/// The pixel at (`x1` - 1, `y1` - 1), or black outside.
+priv fn pixel(pixels: [u8], width: u64, height: u64, x1: u64, y1: u64) -> f32 {
+    if x1 == 0 || y1 == 0 || x1 > width || y1 > height { return 0.0 }
+    pixels[(y1 - 1) * width + x1 - 1].to_f32()
+}
+
+/// A unit-length description of an aligned 112x112 face.
+pub fn embed(sface: Model, crop: [u8]) -> Vec<f32> fails { BadModel } {
+    if crop.len() != CROP * CROP { fail BadModel { at: 0 } }
+    let plane: Vec<f32> = Vec.with_capacity(crop.len())
+    for p in crop { plane.push(p.to_f32()) }
+    let out = sface.run(grey_input(plane, CROP, CROP))?
+    if out.len() != 1 || out[0].data.len() != EMBEDDING { fail BadModel { at: out.len() } }
+    let v = out[0].data.clone()
+    let sum: f32 = 0.0
+    for x in v { sum += x * x }
+    if !(sum > 0.0 && sum < 1.0e18) { fail BadModel { at: 2 } }
+    let len = std.f32.sqrt(sum)
+    for i in 0..v.len() { v[i] = v[i] / len }
+    v
+}
+
+/// True for exactly 128 finite numbers of unit length.
+pub fn valid_embedding(e: [f32]) -> bool {
+    if e.len() != EMBEDDING { return false }
+    let sum: f32 = 0.0
+    for x in e { sum += x * x }
+    // NaN and infinity fail both comparisons.
+    sum > 0.999 && sum < 1.001
+}
+
+/// Whether two embeddings show the same person. Anything malformed is not a match.
+pub fn matches(a: [f32], b: [f32], threshold: f32) -> bool {
+    if !valid_embedding(a) || !valid_embedding(b) || !(threshold > 0.0 && threshold < 1.0) { return false }
+    let s: f32 = 0.0
+    for i in 0..EMBEDDING { s += a[i] * b[i] }
+    finite(s) && s >= threshold
+}

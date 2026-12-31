@@ -1,0 +1,94 @@
+/// How one verification is decided. No camera, socket or logind here: those are services, so
+/// tests can put every event at an exact nanosecond.
+namespace kindred
+
+pub enum Sight { Nobody, Several, Person(Vec<f32>) }
+
+/// What one lit frame showed, and when the camera took it (monotonic clock).
+pub struct Shot {
+    pub taken_ns: u64,
+    pub sight: Sight,
+}
+
+pub service Eye {
+    fn open() fails { CamError }
+    /// The next analysed frame, or `None` when none came before `until_ns`.
+    fn look(until_ns: u64) -> Option<Shot> fails { CamError, BadModel }
+    fn close()
+}
+
+/// The faces enrolled for a user, read fresh for every request.
+pub service Roll {
+    fn faces(uid: u32) -> Vec<Enrolled> fails { Refused, std.sys.IoError }
+}
+
+/// The connection being served and the socket others wait on.
+@derive(Copy)
+pub struct Client { pub listener: i32, pub conn: i32 }
+
+/// The process that asked, and the session rules for the user it asked about.
+pub service Asker {
+    /// The client hung up. Also a chance to turn away other clients.
+    fn gone(c: Client) -> bool
+    /// The caller and the user's session satisfy the rules right now.
+    fn allowed(c: Client, uid: u32) -> bool
+}
+
+/// `counted` says whether this attempt uses up one of the user's failures. Only an attempt
+/// that saw a fresh frame can.
+@derive(std.Eq, std.Show, Copy)
+pub struct Outcome {
+    pub verdict: Verdict,
+    pub counted: bool,
+}
+
+/// The client stops listening after `wait_ms`, so the daemon has to be done a little sooner or its
+/// answer is lost. One more frame's analysis takes about 100 ms and can run past the end.
+priv fn decide_within_ms(wait_ms: u32) -> u64 {
+    let wait = wait_ms.to_u64()
+    wait - std.num.min(150, wait / 2)
+}
+
+/// Decides one request received at `received_ns`. Match needs all of: an allowed asker, exactly
+/// one face in a frame taken after the request, a match, and then, with the camera closed again,
+/// time left, the client still there and the asker still allowed.
+pub fn judge(faces: [Enrolled], c: Client, r: VerifyRequest, received_ns: u64) -> Outcome needs { Eye, Asker, std.sys.Clock } {
+    if !Asker.allowed(c, r.uid) { return Outcome { verdict: .Refused, counted: false } }
+    if faces.len() == 0 || Asker.gone(c) { return Outcome { verdict: .Unavailable, counted: false } }
+    let until = received_ns + decide_within_ms(r.wait_ms) * 1000000
+    let o = watch(faces, c, received_ns, until)
+    if o.verdict != .Match { return o }
+    if Asker.gone(c) { return Outcome { verdict: .Unavailable, counted: true } }
+    if !Asker.allowed(c, r.uid) { return Outcome { verdict: .Refused, counted: true } }
+    // Last, because everything above takes time too.
+    if std.sys.Clock.now() >= until { return Outcome { verdict: .NoMatch, counted: true } }
+    o
+}
+
+/// Watches until a face decides it or time runs out. The camera is closed on return.
+priv fn watch(faces: [Enrolled], c: Client, received_ns: u64, until: u64) -> Outcome needs { Eye, Asker, std.sys.Clock } {
+    // The session check and the face store may have been slow. Do not flash the camera for nothing.
+    if std.sys.Clock.now() >= until || Asker.gone(c) { return Outcome { verdict: .Unavailable, counted: false } }
+    let seen = false
+    try {
+        Eye.open()?
+        defer Eye.close()
+        loop {
+            if std.sys.Clock.now() >= until { return Outcome { verdict: if seen { .NoMatch } else { .Unavailable }, counted: seen } }
+            if Asker.gone(c) { return Outcome { verdict: .Unavailable, counted: seen } }
+            let .Some(shot) = Eye.look(until)? else { continue }
+            // A frame from before the request may show someone who has left, and one from the
+            // future means the clocks do not agree.
+            if shot.taken_ns <= received_ns || shot.taken_ns > std.sys.Clock.now() { continue }
+            seen = true
+            match shot.sight {
+                .Nobody => {}
+                .Several => return Outcome { verdict: .Refused, counted: true },
+                .Person(e) => { if any_match(faces, e, THRESHOLD) { return Outcome { verdict: .Match, counted: false } } }
+            }
+        }
+    } catch {
+        // Not the user's failure, whatever was seen before. The limit on starts still applies.
+        CamError { .. } | BadModel { .. } => Outcome { verdict: .Unavailable, counted: false },
+    }
+}

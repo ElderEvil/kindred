@@ -1,0 +1,118 @@
+/// The daemon's request loop over `csrc/server.c`.
+namespace kindred
+
+pub extern service SrvSys {
+    priv fn listen(path: [u8]) -> i32 = "kindred_srv_listen"
+    priv fn inherit(path: [u8]) -> i32 = "kindred_srv_inherit"
+    priv fn next(listener: i32, accept_ms: i32, request_ms: i32, mut out: [u8]) -> i32 = "kindred_srv_next"
+    priv fn gone(conn: i32) -> i32 = "kindred_srv_gone"
+    priv fn allowed(conn: i32, uid: u32) -> i32 = "kindred_srv_allowed"
+    priv fn finish(conn: i32, reply: [u8]) -> i32 = "kindred_srv_finish"
+}
+
+/// Milliseconds a connected client gets to send its request.
+priv const REQUEST_MS: i32 = 1000
+
+/// Tells every other waiting client that the camera is in use, so none of them waits for it.
+/// Bounded, so a flood cannot hold up the current attempt.
+priv fn turn_away(listener: i32) needs { SrvSys } {
+    for _i in 0..5u64 {
+        let msg: Vec<u8> = Vec.filled(MESSAGE_BYTES, 0)
+        let conn = SrvSys.next(listener, 0, REQUEST_MS, mut msg)
+        if conn < 0 { return }
+        let _ = answer(conn, parse_request(msg), .Busy)
+    }
+}
+
+/// Replies when the request was well formed, and closes the connection either way. True when
+/// a reply was sent.
+priv fn answer(conn: i32, request: Option<VerifyRequest>, v: Verdict) -> bool needs { SrvSys } {
+    let reply: Vec<u8> = if request is .Some(r) { reply_bytes(v, r) } else { [] }
+    SrvSys.finish(conn, reply) == 0 && reply.len() > 0
+}
+
+/// Handles one request from start to reply. Limits are saved before the camera starts and
+/// before any reply but a match, so killing the daemon does not win extra attempts.
+priv fn handle(mut limits: Limits, dir: str, client: Client, r: VerifyRequest, received: u64) -> Outcome needs { Eye, Asker, Roll, SrvSys, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    // Before the limits: a request that may not be made must not use up the user's attempts.
+    if !Asker.allowed(client, r.uid) || !limits.admit(r.uid, received) {
+        let o = Outcome { verdict: .Refused, counted: false }
+        let _ = answer(client.conn, .Some(r), o.verdict)
+        return o
+    }
+    let admitted = try save_limits(dir, limits)
+    if admitted is .Err(_) { let _ = answer(client.conn, .Some(r), .Unavailable) }
+    admitted?
+    let o = try { judge(Roll.faces(r.uid)?, client, r, received) } catch {
+        // An unreadable face file is not the user's failure.
+        Refused { .. } | std.sys.IoError { .. } => Outcome { verdict: .Unavailable, counted: false },
+    }
+    if o.verdict == .Match {
+        // A match nobody received clears nothing.
+        let sent = answer(client.conn, .Some(r), .Match)
+        limits.settle(r.uid, std.sys.Clock.now(), if sent { o } else { Outcome { verdict: .Unavailable, counted: true } })
+        save_limits(dir, limits)?
+        return o
+    }
+    limits.settle(r.uid, std.sys.Clock.now(), o)
+    let saved = try save_limits(dir, limits)
+    let _ = answer(client.conn, .Some(r), o.verdict)
+    saved?
+    o
+}
+
+/// The installed daemon, on the socket systemd passes in. Ends after a quiet minute to give its
+/// memory back; systemd keeps the socket and starts it again for the next request.
+pub fn daemon() -> u8 needs { Eye, Asker, Roll, SrvSys, HostSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    if HostSys.private_dir(std.bytes.of_str(STATE)) != 0 {
+        std.sys.Stdio.eprintln("$STATE is missing or not private")
+        return 1
+    }
+    let listener = SrvSys.inherit(std.bytes.of_str(SOCKET))
+    if listener < 0 {
+        std.sys.Stdio.eprintln("this is started by systemd, through kindred.socket")
+        return 1
+    }
+    answer_all(listener, STATE, true)
+}
+
+priv const SOCKET: str = "/run/kindred/verify.sock"
+/// Attempts and pauses, in memory until reboot.
+priv const STATE: str = "/run/kindred-state"
+priv const QUIET_MS: i32 = 60000
+
+priv fn answer_all(listener: i32, dir: str, may_end: bool) -> u8 needs { Eye, Asker, Roll, SrvSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    try {
+        let limits = load_limits(dir, std.sys.Clock.now())?
+        loop {
+            let msg: Vec<u8> = Vec.filled(MESSAGE_BYTES, 0)
+            let conn = SrvSys.next(listener, QUIET_MS, REQUEST_MS, mut msg)
+            // EBADF, EINVAL and ENOTSOCK will not go away.
+            if conn == 0 - 9 || conn == 0 - 22 || conn == 0 - 88 { return 1 }
+            if conn == 0 - ETIMEDOUT && may_end { return 0 }
+            if conn < 0 { continue }
+            let received = std.sys.Clock.now()
+            let .Some(r) = parse_request(msg) else {
+                let _ = answer(conn, .None, .Unavailable)
+                continue
+            }
+            let o = handle(mut limits, dir, Client { listener, conn }, r, received)?
+            std.sys.Stdio.eprintln("uid ${r.uid}: ${verdict_name(o.verdict)}")
+        }
+    } catch {
+        // Without working limits the face stays off and the password is used.
+        Refused { why } => std.sys.Stdio.eprintln(why),
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot keep the limits file"),
+    }
+    1
+}
+
+priv fn verdict_name(v: Verdict) -> str {
+    match v {
+        .Match => "match",
+        .NoMatch => "no match",
+        .Refused => "refused",
+        .Busy => "busy",
+        .Unavailable => "unavailable",
+    }
+}

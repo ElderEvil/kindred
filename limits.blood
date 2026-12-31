@@ -1,0 +1,156 @@
+/// Limits on face attempts per user. They only ever turn the face off; the password is
+/// not affected by anything here.
+namespace kindred
+
+priv const WINDOW_NS: u64 = 600000000000
+priv const MAX_FAILURES: u64 = 5
+/// Attempts of any kind per user per minute, so cancelling early cannot flash the camera forever.
+priv const MINUTE_NS: u64 = 60000000000
+priv const MAX_STARTS: u64 = 10
+priv const MAX_USERS: u64 = 64
+
+priv struct Record {
+    uid: u32,
+    failures: Vec<u64>,
+    starts: Vec<u64>,
+    off_until: u64,
+    /// An attempt has started and not ended. Found after a restart, it counts as a failure.
+    running: bool,
+}
+
+pub struct Limits { priv records: Vec<Record> }
+
+pub fn Limits.new() -> Limits { Limits { records: [] } }
+
+priv fn recent(times: [u64], now: u64, span: u64) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for t in times { if now - std.num.min(now, t) < span { kept.push(t) } }
+    kept
+}
+
+/// Finds or adds the user's record. `None` when too many users are being tracked.
+priv fn slot(mut l: Limits, uid: u32, now: u64) -> Option<u64> {
+    for i in 0..l.records.len() { if l.records[i].uid == uid { return .Some(i) } }
+    if l.records.len() >= MAX_USERS {
+        let kept: Vec<Record> = []
+        for r in l.records {
+            let failures = recent(r.failures, now, WINDOW_NS)
+            let starts = recent(r.starts, now, MINUTE_NS)
+            if failures.len() > 0 || starts.len() > 0 || r.off_until > now {
+                kept.push(Record { uid: r.uid, failures, starts, off_until: r.off_until, running: r.running })
+            }
+        }
+        l.records = move kept
+        if l.records.len() >= MAX_USERS { return .None }
+    }
+    l.records.push(Record { uid, failures: [], starts: [], off_until: 0, running: false })
+    .Some(l.records.len() - 1)
+}
+
+/// Whether an attempt may start now. A true answer counts as a start.
+pub fn Limits.admit(mut l: Limits, uid: u32, now: u64) -> bool {
+    let .Some(i) = slot(mut l, uid, now) else { return false }
+    if now < l.records[i].off_until { return false }
+    let starts = recent(l.records[i].starts, now, MINUTE_NS)
+    if starts.len() >= MAX_STARTS { return false }
+    starts.push(now)
+    l.records[i].starts = move starts
+    l.records[i].running = true
+    true
+}
+
+/// Records how an admitted attempt ended. A match clears the failures.
+pub fn Limits.settle(mut l: Limits, uid: u32, now: u64, o: Outcome) {
+    let .Some(i) = slot(mut l, uid, now) else { return }
+    l.records[i].running = false
+    if o.verdict == .Match {
+        l.records[i].failures = []
+        return
+    }
+    if !o.counted { return }
+    let failures = recent(l.records[i].failures, now, WINDOW_NS)
+    failures.push(now)
+    if failures.len() >= MAX_FAILURES {
+        l.records[i].off_until = now + WINDOW_NS
+        failures = []
+    }
+    l.records[i].failures = move failures
+}
+
+priv fn push_times(mut b: Vec<u8>, times: [u64]) {
+    b.push_u32_le(times.len().to_u32())
+    for t in times { b.push_u64_le(t) }
+}
+
+pub fn limits_bytes(l: Limits) -> Vec<u8> {
+    let b: Vec<u8> = [75, 78, 68, 76]
+    b.push_u32_le(1)
+    b.push_u32_le(l.records.len().to_u32())
+    for r in l.records {
+        b.push_u32_le(r.uid)
+        b.push_u64_le(r.off_until)
+        b.push_u32_le(if r.running { 1 } else { 0 })
+        push_times(mut b, r.failures)
+        push_times(mut b, r.starts)
+    }
+    sealed(b)
+}
+
+/// Reads `count` and that many times at `at`, moving it along.
+priv fn pull_times(b: [u8], mut at: u64, most: u64) -> Vec<u64> fails { Refused } {
+    if at + 4 > b.len() { fail Refused { why: DAMAGED } }
+    let count = std.bytes.load_u32_le(b, at).to_u64()
+    at += 4
+    if count > most || at + count * 8 > b.len() { fail Refused { why: DAMAGED } }
+    let times: Vec<u64> = []
+    for i in 0..count { times.push(std.bytes.load_u64_le(b, at + i * 8)) }
+    at += count * 8
+    times
+}
+
+priv const DAMAGED: str = "the limits file is damaged"
+
+pub fn parse_limits(bytes: [u8], now: u64) -> Limits fails { Refused } {
+    if bytes.len() < 16 || bytes[0] != 75 || bytes[1] != 78 || bytes[2] != 68 || bytes[3] != 76 { fail Refused { why: DAMAGED } }
+    let end = bytes.len() - 4
+    if std.bytes.load_u32_le(bytes, end) != std.hash.crc32(bytes[0..end]) { fail Refused { why: DAMAGED } }
+    let count = std.bytes.load_u32_le(bytes, 8).to_u64()
+    if std.bytes.load_u32_le(bytes, 4) != 1 || count > MAX_USERS { fail Refused { why: DAMAGED } }
+    let b = bytes[0..end]
+    let at: u64 = 12
+    let records: Vec<Record> = []
+    for _i in 0..count {
+        if at + 16 > end { fail Refused { why: DAMAGED } }
+        let uid = std.bytes.load_u32_le(b, at)
+        let off_until = std.num.min(std.bytes.load_u64_le(b, at + 4), now + WINDOW_NS)
+        let running = std.bytes.load_u32_le(b, at + 12)
+        if running > 1 { fail Refused { why: DAMAGED } }
+        at += 16
+        let failures = pull_times(b, mut at, MAX_FAILURES)?
+        let starts = pull_times(b, mut at, MAX_STARTS)?
+        records.push(Record { uid, failures, starts, off_until, running: running == 1 })
+    }
+    if at != end { fail Refused { why: DAMAGED } }
+    Limits { records }
+}
+
+/// Limits saved by an earlier run of the daemon since the last reboot (`dir` is in `/run`).
+pub fn load_limits(dir: str, now: u64) -> Limits needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let path = "$dir/limits"
+    if !std.sys.Fs.exists(path)? { return Limits.new() }
+    let bytes = try { load(path, 65536)? } catch {
+        BadModel { .. } => fail Refused { why: DAMAGED },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+    let l = parse_limits(bytes.view_of(), now)?
+    // The daemon died during these. Nobody knows what the camera saw, so assume the worst.
+    let cut_short: Vec<u32> = []
+    for r in l.records { if r.running { cut_short.push(r.uid) } }
+    for uid in cut_short { l.settle(uid, now, Outcome { verdict: .Unavailable, counted: true }) }
+    l
+}
+
+/// Not synced to disk: `/run` is memory, and a reboot clears it anyway.
+pub fn save_limits(dir: str, l: Limits) needs { std.sys.Fs } fails { std.sys.IoError } {
+    replace_file(dir, "limits", limits_bytes(l), false)?
+}

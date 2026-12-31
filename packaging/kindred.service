@@ -1,0 +1,44 @@
+[Unit]
+Description=Kindred face check
+Documentation=file:///usr/share/doc/kindred/README.md
+Requires=kindred.socket
+After=kindred.socket
+
+[Service]
+ExecStart=/usr/bin/kindred daemon
+User=kindred
+Group=kindred
+SupplementaryGroups=video
+UMask=0077
+StateDirectory=kindred
+StateDirectoryMode=0700
+RuntimeDirectory=kindred-state
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+LimitCORE=0
+MemoryMax=400M
+TasksMax=16
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources

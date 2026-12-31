@@ -1,0 +1,184 @@
+/// Development only, left out of the package: any store, saved frames instead of the camera, and
+/// a daemon that runs without systemd.
+namespace kindred
+
+/// Pixels of a frame saved by `capture`.
+priv fn saved_frame(path: str) -> Vec<u8> needs { std.sys.Fs } fails { BadModel, std.sys.IoError } {
+    let header = pgm([], BRIO.width, BRIO.height)
+    let size = header.len() + (BRIO.width * BRIO.height).to_u64()
+    let file = load(path, size)?
+    if file.len() != size { fail BadModel { at: file.len() } }
+    for i in 0..header.len() { if file.view_of()[i] != header.view_of()[i] { fail BadModel { at: i } } }
+    file.view_of()[header.len()..size].to_vec()
+}
+
+/// Embeddings from `captures/PREFIX-1-*.pgm`, for testing without the camera.
+priv fn gather_saved(nets: Nets, prefix: str, want: u64, faces: [Enrolled]) -> Vec<Vec<f32>> needs { std.sys.Fs } fails { BadModel, Refused, std.sys.IoError } {
+    let got: Vec<Vec<f32>> = []
+    for i in 0..FRAMES_PER_POSE {
+        let pixels = saved_frame("captures/$prefix-1-${i + 1}.pgm")?
+        if keep(nets, pixels, BRIO.width, BRIO.height, want, faces, mut got)? { break }
+    }
+    got
+}
+
+@derive(std.Eq, std.Show)
+pub enum FaceCommand {
+    Enroll { store: str, name: str, from: Option<str> },
+    Test { store: str, from: Option<str> },
+    List { store: str },
+    Remove { store: str, name: str },
+}
+
+/// `None` unless the arguments are exactly one of the four commands. Nothing is guessed: an
+/// incomplete `--from` must not fall back to the camera.
+pub fn parse_face_command(a: [str]) -> Option<FaceCommand> {
+    let n = a.len()
+    let from: Option<str> = .None
+    let plain = n
+    if n >= 4 && a[n - 2] == "--from" {
+        if !valid_name("${a[n - 1]}.pgm") || a[n - 1].starts_with("-") { return .None }
+        from = .Some(a[n - 1].clone())
+        plain = n - 2
+    }
+    if plain < 2 || plain > 3 { return .None }
+    for i in 1..plain { if a[i].starts_with("-") { return .None } }
+    let store = a[1].clone()
+    match a[0] {
+        "enroll" => if plain == 3 { .Some(.Enroll { store, name: a[2].clone(), from }) } else { .None },
+        "test" => if plain == 2 { .Some(.Test { store, from }) } else { .None },
+        "list" => if n == 2 { .Some(.List { store }) } else { .None },
+        "remove" => if n == 3 { .Some(.Remove { store, name: a[2].clone() }) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Runs one of the four commands. `None` when the arguments are not one of them.
+/// Exit codes: 0 done or matched, 1 refused or failed, 3 no match.
+pub fn faces_command(a: [str]) -> Option<u8> needs { CamSys, HostSys, std.sys.Fs, std.sys.Stdio } {
+    let .Some(command) = parse_face_command(a) else { return .None }
+    let store = a[1]
+    if HostSys.private_dir(std.bytes.of_str(store)) != 0 {
+        std.sys.Stdio.eprintln("$store must be a directory you own that nobody else can enter (mode 0700)")
+        return .Some(1)
+    }
+    let code: u8 = try {
+        match command {
+            .Enroll { store, name, from } => {
+                let at = Place { store, models: "models", uid: HostSys.euid(), camera: BRIO }
+                if from is .Some(prefix) {
+                    if !valid_face_name(name) { fail Refused { why: "names use a-z, 0-9 and dashes, up to 32" } }
+                    let samples = gather_saved(load_nets(at.models)?, prefix, ENROLL_SAMPLES, [])?
+                    add_face(at.store, at.uid, name, combine(samples)?)?
+                    std.sys.Stdio.write_out("enrolled $name\n")?
+                } else { enroll(at, name)? }
+                0
+            }
+            .Test { store, from } => {
+                let at = Place { store, models: "models", uid: HostSys.euid(), camera: BRIO }
+                let hit = if from is .Some(prefix) {
+                    let faces = load_faces(at.store, at.uid)?
+                    if faces.len() == 0 { fail Refused { why: "no face is enrolled" } }
+                    gather_saved(load_nets(at.models)?, prefix, 1, faces)?.len() > 0
+                } else { test_face(at)? }
+                std.sys.Stdio.write_out(if hit { "match\n" } else { "no match\n" })?
+                if hit { 0 } else { 3 }
+            }
+            .List { store } => {
+                for f in load_faces(store, HostSys.euid())? { std.sys.Stdio.write_out("${f.name}\n")? }
+                0
+            }
+            .Remove { store, name } => {
+                remove_face(store, HostSys.euid(), name)?
+                std.sys.Stdio.write_out("removed $name\n")?
+                0
+            }
+        }
+    } catch {
+        Refused { why } => { std.sys.Stdio.eprintln(why); 1 },
+        CamError { code } => { std.sys.Stdio.eprintln("camera error: errno $code"); 1 },
+        BadModel { .. } => { std.sys.Stdio.eprintln("a model or image file is damaged"); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("could not read or write $path"); 1 },
+    }
+    .Some(code)
+}
+
+pub layer Infrared(id: CameraId): Device needs { CamSys } {
+    fn start() -> u64 fails { CamError } {
+        let Camera { handle, .. } = find_camera(id)?
+        handle
+    }
+    fn frame(handle: u64, timeout_ms: i32) -> Frame fails { CamError } { next_frame(handle, id, timeout_ms)? }
+    fn stop(handle: u64) { let _ = CamSys.close(handle) }
+}
+
+/// `captures/PREFIX-1-*.pgm` over and over, one every 66 ms like lit frames from the camera.
+pub layer Replay(prefix: str): Eye needs { Gaze, std.sys.Fs, std.sys.Clock } {
+    let shown: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    fn open() fails { CamError } { shown.set(0) }
+    fn look(until_ns: u64) -> Option<Shot> fails { CamError, BadModel } {
+        if std.sys.Clock.now() >= until_ns { return .None }
+        std.sys.Clock.sleep(std.time.millis(66))
+        let taken_ns = std.sys.Clock.now()
+        let i = shown.get() % FRAMES_PER_POSE + 1
+        shown.set(i)
+        let pixels = saved_frame("captures/$prefix-1-$i.pgm") catch { std.sys.IoError { .. } => fail CamError { code: 2 }, _ => ? }
+        .Some(Shot { taken_ns, sight: Gaze.see(pixels, BRIO.width, BRIO.height)? })
+    }
+    fn close() {}
+}
+
+/// The pretend camera of `kindred simulate`: a new sight every 50 ms. Exists only in this
+/// development tool; the daemon will have its own program with the real camera.
+pub layer Pretend(who: str): Eye, Asker, Roll needs { std.sys.Clock, SrvSys, HostSys } {
+    fn open() fails { CamError } {
+        if who == "broken" { fail CamError { code: 19 } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fn look(until_ns: u64) -> Option<Shot> fails { CamError, BadModel } {
+        let _ = until_ns
+        std.sys.Clock.sleep(std.time.millis(50))
+        let taken_ns = std.sys.Clock.now()
+        match who {
+            "me" | "real" => .Some(Shot { taken_ns, sight: .Person(pretend_face(5)) }),
+            "other" => .Some(Shot { taken_ns, sight: .Person(pretend_face(6)) }),
+            "two" => .Some(Shot { taken_ns, sight: .Several }),
+            "stale" => .Some(Shot { taken_ns: 1, sight: .Person(pretend_face(5)) }),
+            _ => .Some(Shot { taken_ns, sight: .Nobody }),
+        }
+    }
+    fn close() {}
+    fn faces(uid: u32) -> Vec<Enrolled> fails { Refused, std.sys.IoError } {
+        let _ = uid
+        [Enrolled { name: "pretend", embedding: pretend_face(5) }]
+    }
+    fn gone(c: Client) -> bool {
+        turn_away(c.listener)
+        SrvSys.gone(c.conn) != 0
+    }
+    fn allowed(c: Client, uid: u32) -> bool {
+        // "real" asks logind, as the daemon will. The others work without a desktop.
+        if who == "real" { return SrvSys.allowed(c.conn, uid) == 1 }
+        c.conn >= 0 && uid == HostSys.euid() && who != "away"
+    }
+}
+
+priv fn pretend_face(at: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.filled(EMBEDDING, 0.0)
+    v[at] = 1.0
+    v
+}
+
+/// Development: serves `DIR/verify.sock` to the calling user until killed.
+pub fn serve(dir: str) -> u8 needs { Eye, Asker, Roll, SrvSys, HostSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    if HostSys.private_dir(std.bytes.of_str(dir)) != 0 {
+        std.sys.Stdio.eprintln("$dir must be a directory you own that nobody else can enter (mode 0700)")
+        return 1
+    }
+    let listener = SrvSys.listen(std.bytes.of_str("$dir/verify.sock"))
+    if listener < 0 {
+        std.sys.Stdio.eprintln("cannot listen: errno ${0 - listener}")
+        return 1
+    }
+    answer_all(listener, dir, false)
+}

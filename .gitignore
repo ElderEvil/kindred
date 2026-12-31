@@ -1,0 +1,32 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/kindred
+
+# never commit biometric data
+*.pgm
+/captures/
+
+/ref/.venv/
+/models/*.onnx
+/models/*.kndm
+__pycache__/
+/ref/timing.txt
+
+/ref/people/
+/ref/spoof/
+/build/
+/dist/
+
+# faces, pictures and videos of people, wherever they end up
+*.knd
+*.jpg
+*.jpeg
+*.png
+*.mp4
+*.npy

@@ -1,0 +1,20 @@
+[Unit]
+Description=Kindred PIN and face for lock screens
+
+[Socket]
+ListenSequentialPacket=/run/kindred/unlock.sock
+# Anyone may ask, but only about themselves, and only while their own screen is locked.
+SocketMode=0666
+DirectoryMode=0755
+Accept=yes
+MaxConnections=8
+# For local sockets the source is the user, so one account cannot take every place.
+MaxConnectionsPerSource=3
+# Too many connections must slow down, not switch the socket off.
+TriggerLimitIntervalSec=0
+PollLimitIntervalSec=2s
+PollLimitBurst=10
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

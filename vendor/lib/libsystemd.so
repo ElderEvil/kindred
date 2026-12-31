@@ -1,0 +1,2 @@
+/* Linker script, not a library: Bazzite ships libsystemd without the development link. */
+INPUT(/usr/lib64/libsystemd.so.0)

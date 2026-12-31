@@ -1,0 +1,2 @@
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y install --setopt=install_weak_deps=False gcc make pam-devel libxcrypt-devel systemd-devel systemd-rpm-macros rpm-build systemd sudo procps-ng pam-u2f dbus-broker systemd-pam clang compiler-rt libasan libubsan util-linux && dnf clean all

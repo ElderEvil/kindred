@@ -1,0 +1,162 @@
+/// The installed commands: `setup`, `enroll`, `list`, `remove` and `test`.
+///
+/// They are run through sudo. Root is given up for the `kindred` system user before anything touches
+/// the camera, a model or the store.
+namespace kindred
+
+pub const STORE: str = "/var/lib/kindred"
+pub const MODELS: str = "/usr/share/kindred"
+
+pub const HELP: str = "Kindred recognises your face with an infrared camera.\n\n  sudo kindred setup [N]      find the infrared camera and remember it\n  sudo kindred enroll NAME    add your face under a name, such as 'me' or 'glasses'\n  sudo kindred test           check whether the camera recognises you\n  sudo kindred list           show the names of your enrolled faces\n  sudo kindred remove NAME    forget one\n\nAdd --user LOGIN to act for someone else. Enrolling changes nothing about how you log in:\nsee /usr/share/doc/kindred/README.md for that.\n"
+
+@derive(std.Eq, std.Show)
+pub enum Command { Setup(Option<u64>), Enroll(str), Test, List, Remove(str) }
+
+/// The command and the login it is for, if one was named. `None` for anything not understood.
+pub fn parse_command(a: [str]) -> Option<(Command, Option<str>)> {
+    let n = a.len()
+    let user: Option<str> = .None
+    if n >= 3 && a[n - 2] == "--user" {
+        if a[n - 1].starts_with("-") || a[n - 1].len() == 0 { return .None }
+        user = .Some(a[n - 1].clone())
+        n -= 2
+    }
+    if n == 0 || n > 2 || (n == 2 && a[1].starts_with("-")) { return .None }
+    let c: Command = match a[0] {
+        "setup" => {
+            if n == 1 { .Setup(.None) } else {
+                let .Some(d) = number(a[1]) else { return .None }
+                .Setup(.Some(d))
+            }
+        }
+        "enroll" => if n == 2 { .Enroll(a[1].clone()) } else { return .None },
+        "remove" => if n == 2 { .Remove(a[1].clone()) } else { return .None },
+        "test" => if n == 1 { .Test } else { return .None },
+        "list" => if n == 1 { .List } else { return .None },
+        _ => return .None,
+    }
+    .Some((c, user))
+}
+
+/// A plain decimal number below 2^32.
+priv fn number(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 10 { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return .None }
+        v = v * 10 + (c - 48).to_u64()
+    }
+    if v < 4294967295 { .Some(v) } else { .None }
+}
+
+/// The camera chosen at setup.
+pub fn load_camera(store: str) -> Option<CameraId> needs { std.sys.Fs } {
+    let bytes = try { load("$store/camera", 64)? } catch { BadModel { .. } | std.sys.IoError { .. } => return .None }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return .None }
+    parse_camera(text)
+}
+
+/// Whose faces a command is about: `--user`, or else whoever ran sudo.
+priv fn target(user: Option<str>) -> u32 needs { HostSys, std.sys.Env } fails { Refused } {
+    if user is .Some(name) {
+        let uid = HostSys.uid_of(std.bytes.of_str(name))
+        if uid < 0 { fail Refused { why: "there is no user called $name" } }
+        return uid.to_u32()
+    }
+    if std.sys.Env.var("SUDO_UID") is .Some(text) {
+        if number(text) is .Some(uid) { if uid > 0 { return uid.to_u32() } }
+    }
+    fail Refused { why: "say whose face with --user LOGIN" }
+}
+
+/// Cameras checked to be infrared, by hand. A grey picture alone does not prove it.
+priv fn tested(id: CameraId) -> bool { id == BRIO }
+
+priv fn setup(pick: Option<u64>) -> CameraId needs { CamSys, std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let found = detect_cameras()
+    if found.len() == 0 { fail Refused { why: "no infrared camera found. Kindred needs one; an ordinary webcam is too easy to fool" } }
+    let choice: Option<CameraId> = .None
+    if pick is .Some(n) { for f in found { if f.0.to_u64() == n { choice = .Some(f.1) } } } else if found.len() == 1 && tested(found[0].1) { choice = .Some(found[0].1) }
+    let .Some(id) = choice else {
+        for f in found { let known = if tested(f.1) { "" } else { ", not tested with Kindred" }
+            std.sys.Stdio.write_out("  ${f.0}: grey-only camera, ${f.1.width}x${f.1.height}$known\n")? }
+        fail Refused { why: "choose with: sudo kindred setup N\nPick only a real infrared camera with its own light. An ordinary grey camera can be fooled by a phone screen." }
+    }
+    replace_file(STORE, "camera", std.bytes.of_str(camera_text(id)), true)?
+    std.sys.Stdio.write_out("using the infrared camera, ${id.width}x${id.height}\n")?
+    id
+}
+
+/// Runs an installed command.
+pub fn command(a: [str]) -> u8 needs { CamSys, HostSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(parsed) = parse_command(a) else {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    if HostSys.euid() != 0 {
+        std.sys.Stdio.eprintln("run it with sudo: sudo kindred ${a[0]}")
+        return 1
+    }
+    try {
+        let setting_up = parsed.0 is .Setup(_)
+        let uid = if setting_up { 0 } else { target(parsed.1)? }
+        // Someone may have walked up to a terminal where sudo still remembers the password.
+        if !(parsed.0 is .List) && !(parsed.0 is .Test) && HostSys.confirm() != 0 { fail Refused { why: "the password was not confirmed" } }
+        // The test asks the service, whose socket is root's alone.
+        if parsed.0 is .Test { return ask_service(uid)? }
+        if HostSys.step_down() != 0 { fail Refused { why: "the system user 'kindred' is missing; is the package installed properly?" } }
+        if HostSys.private_dir(std.bytes.of_str(STORE)) != 0 { fail Refused { why: "$STORE is missing or not private" } }
+        act(parsed.0, uid)?
+    } catch {
+        Refused { why } => { std.sys.Stdio.eprintln(why); 1 },
+        CamError { code } => { std.sys.Stdio.eprintln(camera_trouble(code)); 1 },
+        BadModel { .. } => { std.sys.Stdio.eprintln("a model file is missing or damaged; reinstall kindred"); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("could not read or write $path"); 1 },
+    }
+}
+
+/// Checks the face through the installed service, exactly as `sudo` would.
+priv fn ask_service(uid: u32) -> u8 needs { HostSys, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Look at the camera.\n")?
+    let r = HostSys.ask(uid)
+    std.sys.Stdio.write_out(match r {
+        1 => "recognised\n",
+        0 => "not recognised\n",
+        2 => "refused. It works only at the unlocked desktop of this computer, for someone with an enrolled face, and pauses for ten minutes after five failures\n",
+        3 => "the camera is in use by another program\n",
+        _ => "no answer. Is the camera plugged in? See: systemctl status kindred.socket kindred.service\n",
+    })?
+    if r == 1 { 0 } else { 3 }
+}
+
+priv fn camera_trouble(code: i32) -> str {
+    match code {
+        16 => "the camera is in use by another program",
+        19 => "the infrared camera is not there. Plug it in, or choose another: sudo kindred setup",
+        13 => "no permission to use the camera",
+        _ => "the camera failed (errno $code)",
+    }
+}
+
+priv fn act(c: Command, uid: u32) -> u8 needs { CamSys, std.sys.Fs, std.sys.Stdio } fails { Refused, CamError, BadModel, std.sys.IoError } {
+    match c {
+        .Setup(pick) => { let _ = setup(pick)?; 0 }
+        .List => {
+            for f in load_faces(STORE, uid)? { std.sys.Stdio.write_out("${f.name}\n")? }
+            0
+        }
+        .Remove(name) => {
+            remove_face(STORE, uid, name)?
+            std.sys.Stdio.write_out("removed $name\n")?
+            0
+        }
+        .Enroll(name) => {
+            let id = if load_camera(STORE) is .Some(known) { known } else { setup(.None)? }
+            std.sys.Stdio.write_out("Look at the camera, alone, for up to five seconds.\n")?
+            enroll(Place { store: STORE, models: MODELS, uid, camera: id }, name)?
+            0
+        }
+        .Test => 0, // done before stepping down
+    }
+}

@@ -1,0 +1,105 @@
+/// Enrolling and testing faces.
+namespace kindred
+
+/// Provisional. Milestone 3 chooses it from measurements of several people.
+pub const THRESHOLD: f32 = 0.45
+priv const DETECT: f32 = 0.6
+/// One camera attempt, from looking for the camera to the last answer, takes at most this long.
+/// Only time the driver spends inside a call can exceed it.
+priv const ATTEMPT_NS: u64 = 5000000000
+
+pub shareable extern service HostSys {
+    priv fn euid() -> u32 = "kindred_sys_euid"
+    priv fn uid_of(name: [u8]) -> i64 = "kindred_sys_uid_of"
+    priv fn confirm() -> i32 = "kindred_sys_confirm"
+    priv fn ask(uid: u32) -> i32 = "kindred_sys_ask"
+    priv fn step_down() -> i32 = "kindred_sys_step_down"
+    priv fn private_dir(path: [u8]) -> i32 = "kindred_sys_private_dir"
+}
+
+/// Where a command works and for whom.
+pub struct Place { pub store: str, pub models: str, pub uid: u32, pub camera: CameraId }
+
+priv struct Nets { yunet: Model, sface: Model }
+
+/// `dir` holds the two model files.
+priv fn load_nets(dir: str) -> Nets needs { std.sys.Fs } fails { BadModel, std.sys.IoError } {
+    Nets {
+        yunet: Model.parse(load("$dir/yunet.kndm", MODEL_BYTES)?.view_of())?,
+        sface: Model.parse(load("$dir/sface.kndm", MODEL_BYTES)?.view_of())?,
+    }
+}
+
+/// The embedding of the only face in an IR frame, or `None` without one. Two faces are refused:
+/// it would be unclear whose is meant.
+priv fn only_face(nets: Nets, pixels: [u8], width: u32, height: u32) -> Option<Vec<f32>> fails { BadModel, Refused } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let faces = detect(nets.yunet, pixels, w, h, DETECT)?
+    if faces.len() > 1 { fail Refused { why: "more than one face in view" } }
+    if faces.len() == 0 { return .None }
+    .Some(embed(nets.sface, align(pixels, w, h, faces[0])?)?)
+}
+
+/// Camera `id`, whichever `/dev/videoN` it is today.
+priv fn find_camera(id: CameraId) -> Camera needs { CamSys } fails { CamError } {
+    let worst: i32 = 19
+    for i in 0..32u32 {
+        if CamSys.candidate(i, id.vid, id.pid, id.index) != 1 { continue }
+        try { return Camera.open("/dev/video$i", id)? } catch {
+            CamError { code } => { if code == 16 || code == 13 { worst = code } },
+        }
+    }
+    fail CamError { code: worst }
+}
+
+/// Embeddings from the camera.
+/// Stops at `want`, or at the first one `faces` matches when testing.
+priv fn gather(nets: Nets, id: CameraId, want: u64, faces: [Enrolled]) -> Vec<Vec<f32>> needs { CamSys } fails { CamError, BadModel, Refused } {
+    let got: Vec<Vec<f32>> = []
+    let until = std.perf.now_ns() + ATTEMPT_NS
+    let c = find_camera(id)?
+    defer Camera.close(move c)
+    loop {
+        let f = next_lit(c, until) catch {
+            CamError { code } => if code == ETIMEDOUT { return got } else { fail CamError { code } },
+        }
+        let before = got.len()
+        let done = keep(nets, f.pixels, f.width, f.height, want, faces, mut got)?
+        // An answer that took too long does not count.
+        if std.perf.now_ns() >= until {
+            if got.len() > before { let _ = got.pop() catch { NotFound { .. } => [] } }
+            return got
+        }
+        if done { return got }
+    }
+}
+
+/// Handles one frame the same way for live and saved images: with `faces` only a match is kept,
+/// without them every clear face is. True when there is enough.
+priv fn keep(nets: Nets, pixels: [u8], width: u32, height: u32, want: u64, faces: [Enrolled], mut got: Vec<Vec<f32>>) -> bool fails { BadModel, Refused } {
+    if only_face(nets, pixels, width, height)? is .Some(e) {
+        if faces.len() == 0 || any_match(faces, e, THRESHOLD) { got.push(e.clone()) }
+    }
+    got.len() >= want
+}
+
+pub fn enroll(at: Place, name: str) needs { CamSys, std.sys.Fs, std.sys.Stdio } fails { CamError, BadModel, Refused, std.sys.IoError } {
+    // Everything that can be refused early is, before the camera comes on.
+    if !valid_face_name(name) { fail Refused { why: "names use a-z, 0-9 and dashes, up to 32" } }
+    let faces = load_faces(at.store, at.uid)?
+    if has_face(faces, name) { fail Refused { why: "that name is already enrolled; remove it first" } }
+    let nets = load_nets(at.models)?
+    let samples = gather(nets, at.camera, ENROLL_SAMPLES, [])?
+    add_face(at.store, at.uid, name, combine(samples)?)?
+    std.sys.Stdio.write_out("enrolled $name\n")?
+}
+
+/// True when a frame matches an enrolled face.
+pub fn test_face(at: Place) -> bool needs { CamSys, std.sys.Fs } fails { CamError, BadModel, Refused, std.sys.IoError } {
+    let faces = load_faces(at.store, at.uid)?
+    if faces.len() == 0 { fail Refused { why: "no face is enrolled" } }
+    let nets = load_nets(at.models)?
+    for e in gather(nets, at.camera, 1, faces)? { if any_match(faces, e, THRESHOLD) { return true } }
+    false
+}
