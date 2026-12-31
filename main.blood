@@ -1,6 +1,6 @@
 namespace kindred
 
-priv const USAGE: str = "usage: kindred dev enroll STORE NAME [--from PREFIX]  (look straight at the camera)\n       kindred dev test STORE [--from PREFIX]\n       kindred dev list STORE\n       kindred dev remove STORE NAME\n       kindred dev probe DEVICE [--save NAME.pgm]   (saved in ./captures)\n       kindred dev capture DEVICE PREFIX              (40 guided frames, about a minute)\n       kindred dev infer MODEL IN.f32 C H W OUT.f32   (development: raw network output)\n       kindred dev face IN.u8 W H OUT.f32             (development: faces, crop and embedding)\n       kindred dev timing DEVICE PREFIX               (development: time from camera start to a match)\n       kindred dev people alone|together|trace PREFIX [--from OTHER]   (development: scores of another person)\n       kindred dev simulate DIR WHO                   (development: the daemon with a pretend camera)\n       kindred dev serve DIR STORE [--from PREFIX]     (development: the daemon, on the camera or saved frames)\n"
+priv const USAGE: str = "usage: kindred dev enroll STORE NAME [--from PREFIX]  (look straight at the camera)\n       kindred dev test STORE [--from PREFIX]\n       kindred dev list STORE\n       kindred dev remove STORE NAME\n       kindred dev probe DEVICE [--save NAME.pgm]   (saved in ./captures)\n       kindred dev capture DEVICE PREFIX              (40 guided frames, about a minute)\n       kindred dev infer MODEL IN.f32 C H W OUT.f32   (development: raw network output)\n       kindred dev face IN.u8 W H OUT.f32             (development: faces, crop and embedding)\n       kindred dev timing DEVICE PREFIX               (development: time from camera start to a match)\n       kindred dev simulate DIR WHO                   (development: the daemon with a pretend camera)\n       kindred dev serve DIR STORE [--from PREFIX]     (development: the daemon, on the camera or saved frames)\n"
 /// Auto-exposure needs about two seconds to settle, so a frame to keep comes only from the last few.
 priv const WARMUP_FRAMES: u64 = 60
 priv const KEEP_FRAMES: u64 = 4
@@ -222,7 +222,6 @@ pub fn main() -> u8 {
             }
         }
         if faces_command(a) is .Some(code) { return code }
-        if people_command(a) is .Some(code) { return code }
         if a.len() == 3 && a[0] == "simulate" {
             provide { Pretend(a[2].clone()) } { return serve(a[1]) }
         }

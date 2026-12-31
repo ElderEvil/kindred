@@ -11,7 +11,7 @@ HARDEN = -std=c11 -O2 -g -Wall -Wextra -Werror -D_FORTIFY_SOURCE=3 -fstack-prote
 all: build/kindred build/confirm build/unlock build/pam_kindred.so build/kindred-pin
 
 # The installed program is built from a copy without the tests and development tools.
-DEV = main.blood people.blood dev_tools.blood package.blood $(wildcard *_tests.blood)
+DEV = main.blood dev_tools.blood package.blood $(wildcard *_tests.blood)
 build/kindred: $(wildcard *.blood) $(wildcard csrc/*) packaging/main.blood.in
 	(cd models && grep kndm SHA256SUMS | sha256sum -c --quiet)
 	rm -rf build/src && mkdir -p build/src

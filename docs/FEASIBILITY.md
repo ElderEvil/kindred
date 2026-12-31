@@ -1,5 +1,9 @@
 # Milestone 1.5: feasibility
 
+The one-off scripts named below (`bench/`, `people.blood`, `ref/evaluate.py`, `ref/impostors.py`,
+`ref/inventory.py` and the spoof, people, laptop and live tests) were removed after the first commit. To get one
+back: `git checkout 654b9c8 -- PATH`.
+
 Status: with QA. Separation is measured for one enrolled person in one session.
 
 | Question | Result (2026-12-31, Ryzen 5800X, one thread) |
