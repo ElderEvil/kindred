@@ -1,5 +1,5 @@
 Name:           kindred
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Face recognition for Linux logins with an infrared camera
 # The program's own licence is still to be chosen. Models: YuNet MIT, SFace Apache-2.0.
@@ -37,7 +37,6 @@ fi
 
 %files
 %{_bindir}/kindred
-%{_bindir}/kindred-pin
 %{_prefix}/libexec/kindred/
 %{_prefix}/lib/pam.d/kindred-manage
 %{_libdir}/security/pam_kindred.so

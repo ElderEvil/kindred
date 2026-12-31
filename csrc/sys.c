@@ -57,21 +57,36 @@ int32_t kindred_sys_step_down(void)
     return 0;
 }
 
-/* Asks for the password of whoever ran sudo, through /usr/libexec/kindred/confirm. 0 if right. A
- * plain root shell has nobody to ask and passes. */
-int32_t kindred_sys_confirm(void)
+/* Runs one of our own helpers and waits. Its exit code, or 1 for anything unusual. */
+static int run_helper(char *const argv[])
 {
-    static const char helper[] = "/usr/libexec/kindred/confirm";
     pid_t p = fork();
-    if (p < 0) return -errno;
+    if (p < 0) return 1;
     if (p == 0) {
-        execl(helper, helper, (char *)NULL);
+        execv(argv[0], argv);
         _exit(127);
     }
     int st;
     while (waitpid(p, &st, 0) < 0)
-        if (errno != EINTR) return -errno;
-    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -EACCES;
+        if (errno != EINTR) return 1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+
+/* Asks for the password of whoever ran sudo. 0 if right. A plain root shell has nobody to ask and
+ * passes. */
+int32_t kindred_sys_confirm(void)
+{
+    char *argv[] = { "/usr/libexec/kindred/confirm", NULL };
+    return run_helper(argv) == 0 ? 0 : -EACCES;
+}
+
+/* Sets or removes the PIN of uid. The helper asks for the password and the PIN itself. */
+int32_t kindred_sys_pin(uint32_t uid, int32_t remove)
+{
+    char id[12];
+    snprintf(id, sizeof id, "%u", (unsigned)uid);
+    char *argv[] = { "/usr/libexec/kindred/set-pin", id, remove ? "--remove" : NULL, NULL };
+    return run_helper(argv);
 }
 
 /* sudo runs its command in a new session of root's, but asks its login modules before that, from the

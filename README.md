@@ -1,6 +1,8 @@
 # Kindred
 
-Face recognition for Linux logins, written in Blood. It uses an infrared camera (the kind sold for
+**Native facial authentication for Linux, written in Blood.**
+
+It uses an infrared camera (the kind sold for
 "Windows Hello") and runs entirely on your computer. No picture is ever saved.
 
 Your face alone is never enough. It goes together with a short PIN, or with a security key. A good
@@ -9,11 +11,13 @@ printed photo might pass the face check, so the second part matters.
 ## Set up
 
     sudo kindred setup          # finds the infrared camera
-    sudo kindred enroll me      # look at the camera
-    sudo kindred test
-    sudo kindred-pin            # choose a PIN of 6 to 12 digits
+    sudo kindred add me         # look at the camera
+    sudo kindred test           # does it recognise you?
+    sudo kindred pin            # choose a PIN of 6 to 12 digits
 
-These ask for your password again, even if `sudo` still remembers it. Nothing about logging in has changed yet.
+Most of these ask for your password again, even if `sudo` still remembers it. Nothing about logging in has changed yet.
+
+If something does not work, `sudo kindred doctor` checks every part, without taking a picture, and says what to do.
 
 ## What installing does
 

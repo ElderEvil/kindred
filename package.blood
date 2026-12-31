@@ -1,6 +1,6 @@
 Package {
     name: "kindred"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "kindred.main"
     ffi: Ffi {
         symbols: ["kindred_cam_*", "kindred_sys_*", "kindred_srv_*"]

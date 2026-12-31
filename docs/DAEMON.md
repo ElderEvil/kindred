@@ -157,7 +157,7 @@ again. If the face fails, that module prompts as usual. Without a terminal the m
 
 - The face is one of two factors, by the user's decision. `pam_kindred.so` asks once for "PIN and face, or
   password"; `pam_kindred.so face` is only for stacking with a security key.
-- No separate management service. `setup`, `enroll`, `remove` and `kindred-pin` run under sudo, ask for the
+- No separate management service. `setup`, `enroll`, `remove` and `pin` run under sudo, ask for the
   password again through the PAM service `kindred-manage`, and step down to the user `kindred` to touch faces.
 - `kindred test` asks the installed service, as sudo would.
 - The package leaves out everything under `kindred dev`. Build: `packaging/build-rpm.sh`; test:

@@ -43,7 +43,7 @@ def daemon(word):
 fresh = lambda: sh("rm -f /run/kindred-pin/*")
 MATCH, NO = "6d3a91c5", "92c56e3a"
 if PART != "service":
-    talk("SUDO_USER=ann kindred-pin", ["482913", "482913"], None); sh("touch /var/lib/kindred/1000.knd")
+    talk("env -u SUDO_UID kindred pin --user ann", ["482913", "482913"], None); sh("touch /var/lib/kindred/1000.knd")
 
 if PART == "service":
     print("== the real service")
@@ -59,7 +59,7 @@ if PART == "service":
     check("needs sudo", "run it with sudo" in sh("runuser -u ann -- kindred list").stderr)
     o = talk("sudo -k; sudo kindred setup", ["correct-horse", "correct-horse"]); check("setup confirms the password again; no camera is said plainly", o.count("orrect") == 0 and "Confirm it is you, ann" in o and "no infrared camera found" in o, o)
     o = talk("sudo -k; sudo true; sudo kindred remove me", ["correct-horse", "wrong"]); check("a remembered sudo password is not enough to change faces", "not confirmed" in o, o)
-    o = talk("sudo -k; sudo true; sudo kindred-pin", ["correct-horse", "wrong"]); check("nor to set a PIN", "Nothing was changed" in o and not os.path.exists("/etc/kindred/pins/1000"), o)
+    o = talk("sudo -k; sudo true; sudo kindred pin", ["correct-horse", "wrong"]); check("nor to set a PIN", "Nothing was changed" in o and not os.path.exists("/etc/kindred/pins/1000"), o)
     why = lambda: sh("journalctl -u kindred.service --no-pager -o cat | grep refusing | tail -1").stdout
     # As on a real desktop: a terminal under the user's own service manager, and a sudo that opens a session.
     print("       sudo opens sessions: " + str("pam_systemd" in sh("cat /etc/pam.d/system-auth").stdout))
@@ -84,9 +84,10 @@ if PART == "service":
 
 if PART == "service":
     print("== PIN")
+    o = talk("sudo -k; sudo kindred pin", ["correct-horse", "correct-horse", "482913", "482913"]); check("sets it through sudo, after the password again", "PIN set for ann" in o, o); sh("rm -f /etc/kindred/pins/1000")
     for a, why in ((["12345", ], "too short"), (["12345a"], "letters"), (["123456", "123457"], "typed differently")):
-        o = talk("SUDO_USER=ann kindred-pin", a, None); check("refuses a PIN: " + why, not os.path.exists("/etc/kindred/pins/1000"), o)
-    o = talk("SUDO_USER=ann kindred-pin", ["482913", "482913"], None)
+        o = talk("env -u SUDO_UID kindred pin --user ann", a, None); check("refuses a PIN: " + why, not os.path.exists("/etc/kindred/pins/1000"), o)
+    o = talk("env -u SUDO_UID kindred pin --user ann", ["482913", "482913"], None)
     check("sets a PIN, hashed, root's alone", "PIN set" in o and "482913" not in o and open("/etc/kindred/pins/1000").read().startswith("$y$") and sh("stat -c '%a %U' /etc/kindred/pins/1000").stdout == "600 root\n", o)
     o = talk(SUDO, ["correct-horse"]); check("a PIN without a face changes nothing", won(o) and "PIN" not in o, o)
     
@@ -204,6 +205,28 @@ if PART == "lock":
     sh("systemctl start kindred-unlock.socket; pkill -f fake_daemon"); o = screen("482913"); check("camera service gone: no", not yes(o), o)
     o = screen("correct-horse"); check("camera service gone: password", yes(o), o)
     print("       " + sh("systemd-analyze security 'kindred-unlock@x.service' --no-pager | tail -1").stdout.strip())
+
+if PART == "service":
+    print("== doctor")
+    doc = lambda: sh("env -u SUDO_UID kindred doctor --user ann")
+    row = lambda o, what: next((l for l in o.stdout.splitlines() if l[5:].startswith(what + "  ") or l[5:].startswith(what + " ")), "")
+    check("needs sudo", "run it with sudo" in sh("runuser -u ann -- kindred doctor").stderr)
+    o = doc(); check("names what is missing and exits 1", o.returncode == 1 and row(o, "camera").startswith("FIX") and row(o, "faces").startswith("FIX") and "sudo kindred add me" in row(o, "faces"), o.stdout + o.stderr)
+    check("sees the service, the models, the PIN and sudo", all(row(o, w).startswith("ok") for w in ("service", "models", "PIN", "sudo")), o.stdout)
+    check("the lock screen is off, not wrong", row(o, "lock screen").startswith("off"), o.stdout)
+    P = "/etc/pam.d/sudo"; plain = open(P).read()
+    open("/etc/pam.d/kde", "w").write("auth sufficient pam_kindred.so unlock\nauth include password-auth\n"); o = doc(); check("a lock screen without its helper", "enable --now kindred-unlock.socket" in row(o, "lock screen"), o.stdout)
+    sh("systemctl start kindred-unlock.socket"); o = doc(); check("and with it", row(o, "lock screen").startswith("ok"), o.stdout); sh("systemctl stop kindred-unlock.socket")
+    open(P, "w").write(plain.replace("pam_kindred.so", "pam_kindred.so face")); o = doc(); check("warns about a face alone", "DANGER" in row(o, "sudo"), o.stdout); open(P, "w").write(plain)
+    open("/etc/pam.d/other-login", "w").write("auth sufficient \\\n  pam_kindred.so face\n"); open("/etc/pam.d/su", "a").write("\nauth include other-login\n")
+    o = doc(); check("finds it in any other login file, even on a continued line", "DANGER" in row(o, "other-login") and "does not belong" in row(o, "other-login"), o.stdout); sh("rm /etc/pam.d/other-login; sed -i '/other-login/d' /etc/pam.d/su")
+    pid, fd = pty.fork()
+    if pid == 0: os.execvp("env", ["env", "-u", "SUDO_UID", "kindred", "pin", "--user", "ann"])
+    time.sleep(1); import termios; hidden = not termios.tcgetattr(fd)[3] & termios.ECHO; os.write(fd, b"\x03"); time.sleep(0.5)
+    check("Ctrl-C at the PIN prompt gives the terminal its echo back", hidden and termios.tcgetattr(fd)[3] & termios.ECHO); os.close(fd); os.waitpid(pid, 0)
+    sh("touch /var/lib/kindred/1000.knd; chown kindred /var/lib/kindred/1000.knd; chmod 600 /var/lib/kindred/1000.knd"); o = doc(); check("a damaged face file", "Keep a copy" in row(o, "faces"), o.stdout); sh("rm /var/lib/kindred/1000.knd")
+    sh("systemctl stop kindred.socket"); o = doc(); check("a stopped service", row(o, "service").startswith("FIX"), o.stdout); sh("systemctl start kindred.socket")
+    o = talk("env -u SUDO_UID kindred pin --remove --user ann", [], None); o = doc(); check("removing the PIN", row(o, "PIN").startswith("FIX"), o.stdout); print(o.stdout)
 
 if PART == "service":
     print("== removing the package")

@@ -8,7 +8,7 @@ PAMDIR ?= $(LIBDIR)/security
 UNITDIR ?= $(PREFIX)/lib/systemd/system
 HARDEN = -std=c11 -O2 -g -Wall -Wextra -Werror -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fPIC
 
-all: build/kindred build/confirm build/unlock build/pam_kindred.so build/kindred-pin
+all: build/kindred build/confirm build/unlock build/pam_kindred.so build/set-pin
 
 # The installed program is built from a copy without the tests and development tools.
 DEV = main.blood dev_tools.blood package.blood $(wildcard *_tests.blood)
@@ -34,13 +34,13 @@ build/pam_kindred.so: pam/pam_kindred.c pam/unlock.h pam/pin.c pam/pin.h csrc/cl
 	$(CC) $(HARDEN) $(CFLAGS) -shared -Wl,-z,relro,-z,now -Wl,-z,defs \
 	    -Wl,--version-script=pam/exports.map -o $@ pam/pam_kindred.c pam/pin.c csrc/client.c -lpam -lcrypt
 
-build/kindred-pin: pam/kindred-pin.c pam/pin.c pam/pin.h
+build/set-pin: pam/set_pin.c pam/pin.c pam/pin.h
 	mkdir -p build
-	$(CC) $(HARDEN) $(CFLAGS) -pie -Wl,-z,relro,-z,now -o $@ pam/kindred-pin.c pam/pin.c -lcrypt
+	$(CC) $(HARDEN) $(CFLAGS) -pie -Wl,-z,relro,-z,now -o $@ pam/set_pin.c pam/pin.c -lcrypt
 
 install: all
 	install -D -m 755 build/kindred $(DESTDIR)$(PREFIX)/bin/kindred
-	install -D -m 755 build/kindred-pin $(DESTDIR)$(PREFIX)/bin/kindred-pin
+	install -D -m 755 build/set-pin $(DESTDIR)$(PREFIX)/libexec/kindred/set-pin
 	install -D -m 755 build/confirm $(DESTDIR)$(PREFIX)/libexec/kindred/confirm
 	install -D -m 755 build/unlock $(DESTDIR)$(PREFIX)/libexec/kindred/unlock
 	install -D -m 644 packaging/kindred-manage.pam $(DESTDIR)$(PREFIX)/lib/pam.d/kindred-manage

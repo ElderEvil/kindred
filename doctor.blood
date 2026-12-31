@@ -1,0 +1,154 @@
+/// `kindred doctor`: says in plain words what is set up, what is off, and what needs fixing. It never
+/// takes a picture and changes nothing.
+namespace kindred
+
+/// How a PAM file uses Kindred. Only the exact lines from the README are recognised. `Risky`: something
+/// with the `face` option that is not the README's pair, so the face might be enough. `Unknown`: any
+/// other mention.
+@derive(std.Eq, std.Show, Copy)
+pub enum Wired { Off, Pin, Unlock, WithKey, Risky, Unknown }
+
+/// The words of each line as PAM sees it: a line ending in a backslash goes on in the next, except that a
+/// comment always ends its line. Empty lines are dropped.
+priv fn pam_lines(text: str) -> Vec<Vec<str>> {
+    let all: Vec<Vec<str>> = []
+    let words: Vec<str> = []
+    for raw in text.replace("\t", " ").split("\n") {
+        let commented = raw.contains("#")
+        let line = raw.split("#")[0].trim()
+        let goes_on = !commented && line.ends_with("\\")
+        if goes_on { line = line[0..line.len() - 1].clone() }
+        for w in line.split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+        if goes_on { continue }
+        if words.len() > 0 { all.push(words.clone()) }
+        words = []
+    }
+    if words.len() > 0 { all.push(words) }
+    all
+}
+
+pub fn wired(text: str) -> Wired {
+    let lines = pam_lines(text)
+    let found: Wired = .Off
+    let uses: u64 = 0
+    let face = false
+    for i in 0..lines.len() {
+        let line = std.text.join(lines[i], " ")
+        if !line.contains("pam_kindred") { continue }
+        uses += 1
+        for w in lines[i] { if w == "face" { face = true } }
+        let next = if i + 1 < lines.len() { std.text.join(lines[i + 1], " ") } else { "" }
+        found = if line == "auth sufficient pam_kindred.so" { .Pin }
+            else if line == "auth sufficient pam_kindred.so unlock" { .Unlock }
+            else if line == "auth [success=ignore default=1] pam_kindred.so face" && next == "auth sufficient pam_u2f.so authfile=/etc/u2f_mappings cue userpresence=1" { .WithKey }
+            else { .Unknown }
+    }
+    if face && (uses != 1 || found != .WithKey) { .Risky } else if uses > 1 { .Unknown } else { found }
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv enum Mark { Good, Off, Fix }
+
+priv struct Finding { mark: Mark, what: str, say: str }
+
+priv fn good(what: str, say: str) -> Finding { Finding { mark: .Good, what: what.clone(), say: say.clone() } }
+priv fn off(what: str, say: str) -> Finding { Finding { mark: .Off, what: what.clone(), say: say.clone() } }
+priv fn fix(what: str, say: str) -> Finding { Finding { mark: .Fix, what: what.clone(), say: say.clone() } }
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// `Off` when there is no such file.
+priv fn pam(path: str) -> Wired needs { std.sys.Fs } {
+    try { if std.sys.Fs.exists(path)? { wired(std.sys.Fs.read_text(path)?) } else { .Off } } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .Unknown,
+    }
+}
+
+/// Lines doctor does not know. It cannot say what they do, so it never suggests removing part of them.
+/// Only sudo's and the lock screen's own files may use Kindred at all.
+priv fn unknown(what: str, path: str, w: Wired) -> Finding {
+    let danger = if w == .Risky { "DANGER: may accept the face alone, and a photo might pass. " } else { "not the lines from the README, so not checked. " }
+    let how = if path == SUDO_FILE || path == KDE_FILE { "put back the original $path or copy the README's lines exactly" } else { "put back the original $path. Kindred does not belong in this file" }
+    fix(what, "${danger}Open a root terminal (sudo -s), then $how")
+}
+
+priv const SUDO_FILE: str = "/etc/pam.d/sudo"
+priv const KDE_FILE: str = "/etc/pam.d/kde"
+
+/// The part that needs root: login settings, sockets and the PIN.
+priv fn examine_logins(uid: u32, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    out.push(if there("/run/kindred/verify.sock") { good("service", "ready") } else {
+        fix("service", "not running: sudo systemctl enable --now kindred.socket")
+    })
+    out.push(if there("/etc/kindred/pins/$uid") { good("PIN", "set") } else { fix("PIN", "not set: sudo kindred pin") })
+    if !there("/usr/lib64/security/pam_kindred.so") && !there("/usr/lib/security/pam_kindred.so") {
+        out.push(fix("login module", "missing; reinstall kindred"))
+    }
+    let s = pam(SUDO_FILE)
+    out.push(match s {
+        .Off => off("sudo", "does not use Kindred"),
+        .Pin => good("sudo", "PIN and face, or the password"),
+        .WithKey => good("sudo", "face and a security key, or the password"),
+        .Unlock | .Risky | .Unknown => unknown("sudo", SUDO_FILE, s),
+    })
+    let k = pam(KDE_FILE)
+    out.push(match k {
+        .Off => off("lock screen", "does not use Kindred"),
+        .Unlock => if there("/run/kindred/unlock.sock") { good("lock screen", "PIN and face, or the password") } else {
+            fix("lock screen", "its helper is not running: sudo systemctl enable --now kindred-unlock.socket")
+        },
+        .Pin | .WithKey | .Risky | .Unknown => unknown("lock screen", KDE_FILE, k),
+    })
+    // Every other login file, whether or not something includes it.
+    for dir in ["/etc/pam.d", "/usr/lib/pam.d"] {
+        try {
+            for e in std.sys.Fs.list(dir)? {
+                let path = "$dir/${e.name}"
+                if path == SUDO_FILE || path == KDE_FILE { continue }
+                let w = pam(path)
+                if w != .Off { out.push(unknown(e.name, path, w)) }
+            }
+        } catch { std.sys.IoError { .. } => out.push(fix("login files", "could not look through $dir")) }
+    }
+}
+
+/// The part done as the `kindred` user: camera, models and faces.
+priv fn examine_faces(uid: u32, mut out: Vec<Finding>) needs { CamSys, std.sys.Fs } {
+    if load_camera(STORE) is .Some(id) {
+        let plugged = false
+        for c in detect_cameras() { if c.1 == id { plugged = true } }
+        let size = "${id.width}x${id.height}"
+        out.push(if !plugged { fix("camera", "not plugged in, or not reachable. For another one: sudo kindred setup") }
+            else if tested(id) { good("camera", "infrared, $size, plugged in") }
+            else { good("camera", "$size, plugged in; this model is not tested with Kindred") })
+    } else { out.push(fix("camera", "none chosen: sudo kindred setup")) }
+    try {
+        let _ = load_nets(MODELS)?
+        out.push(good("models", "in place"))
+    } catch { BadModel { .. } | std.sys.IoError { .. } => out.push(fix("models", "missing or damaged; reinstall kindred")) }
+    try {
+        let faces = load_faces(STORE, uid)?
+        let names: Vec<str> = []
+        for f in faces { names.push(f.name.clone()) }
+        out.push(if names.len() == 0 { fix("faces", "none yet: sudo kindred add me") } else { good("faces", std.text.join(names, ", ")) })
+    } catch {
+        Refused { why } => out.push(fix("faces", "$why. Keep a copy of $STORE/$uid.knd before you replace it")),
+        std.sys.IoError { .. } => out.push(fix("faces", "could not read $STORE/$uid.knd. Check that it belongs to 'kindred' and has mode 0600")),
+    }
+}
+
+/// Prints the findings. 0 if nothing needs fixing.
+priv fn tell(all: [Finding]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let wrong: u64 = 0
+    for f in all {
+        let mark = match f.mark { .Good => "ok ", .Off => "off", .Fix => "FIX" }
+        if f.mark == .Fix { wrong += 1 }
+        let gap = ""
+        for _ in f.what.len()..14 { gap.push(" ") }
+        std.sys.Stdio.write_out("$mark  ${f.what}$gap${f.say}\n")?
+    }
+    std.sys.Stdio.write_out(if wrong == 0 { "\nFound nothing to fix. To try your face: sudo kindred test\n" } else { "\nTo fix: $wrong\n" })?
+    if wrong == 0 { 0 } else { 1 }
+}

@@ -1,0 +1,42 @@
+namespace kindred
+
+priv const REST: str = "#%PAM-1.0\nauth       include      system-auth\naccount    include      system-auth\n"
+priv const KEY: str = "auth sufficient pam_u2f.so authfile=/etc/u2f_mappings cue userpresence=1\n"
+priv const FACE: str = "auth [success=ignore default=1] pam_kindred.so face\n"
+
+test "the lines from the README are recognised" {
+    assert wired(REST) == .Off
+    assert wired("auth\tsufficient   pam_kindred.so  \n$REST") == .Pin
+    assert wired("auth       sufficient   pam_kindred.so unlock\n$REST") == .Unlock
+    assert wired("$FACE$KEY$REST") == .WithKey
+    assert wired("auth sufficient \\\n pam_kindred.so\n$REST") == .Pin
+    assert wired("# auth sufficient pam_kindred.so face\n$REST") == .Off
+}
+
+test "a face that might be enough alone is never called fine" {
+    for bad in [
+        "auth sufficient pam_kindred.so face\n",
+        "auth required pam_kindred.so face\n",
+        "auth sufficient \\\n pam_kindred.so \\\n face\n",
+        "auth sufficient pam_kindred.so\nauth sufficient pam_kindred.so face\n",
+        "AUTH sufficient /usr/lib64/security/pam_kindred.so face\n",
+        "# note \\\nauth sufficient pam_kindred.so face\n",
+        "auth include x # note \\\nauth sufficient pam_kindred.so face\n",
+        "auth sufficient pam_kindred.so \\\n face \\",
+        FACE,
+        "${FACE}auth sufficient pam_permit.so\n",
+        "${FACE}auth sufficient pam_u2f.so nouserok cue\n",
+        "${FACE}account required pam_unix.so\n$KEY",
+        "$FACE${KEY}auth sufficient pam_kindred.so face\n",
+    ] { assert wired(bad) == .Risky }
+}
+
+test "anything else is unknown, not fine" {
+    for odd in [
+        "auth sufficient pam_kindred.so nonsense\n",
+        "auth required pam_kindred.so\n",
+        "auth sufficient /usr/lib64/security/pam_kindred.so\n",
+        "session optional pam_kindred.so\n",
+        "auth sufficient pam_kindred.so\nauth sufficient pam_kindred.so\n",
+    ] { assert wired(odd) == .Unknown }
+}

@@ -13,6 +13,8 @@ pub shareable extern service HostSys {
     priv fn uid_of(name: [u8]) -> i64 = "kindred_sys_uid_of"
     priv fn confirm() -> i32 = "kindred_sys_confirm"
     priv fn ask(uid: u32) -> i32 = "kindred_sys_ask"
+    /// The exit code of the PIN tool, 0 to 255.
+    priv fn pin(uid: u32, remove: i32) -> i32 = "kindred_sys_pin"
     priv fn step_down() -> i32 = "kindred_sys_step_down"
     priv fn private_dir(path: [u8]) -> i32 = "kindred_sys_private_dir"
 }

@@ -1,4 +1,4 @@
-/// The installed commands: `setup`, `enroll`, `list`, `remove` and `test`.
+/// The installed commands: `setup`, `add`, `pin`, `test`, `doctor`, `list` and `remove`.
 ///
 /// They are run through sudo. Root is given up for the `kindred` system user before anything touches
 /// the camera, a model or the store.
@@ -7,10 +7,10 @@ namespace kindred
 pub const STORE: str = "/var/lib/kindred"
 pub const MODELS: str = "/usr/share/kindred"
 
-pub const HELP: str = "Kindred recognises your face with an infrared camera.\n\n  sudo kindred setup [N]      find the infrared camera and remember it\n  sudo kindred enroll NAME    add your face under a name, such as 'me' or 'glasses'\n  sudo kindred test           check whether the camera recognises you\n  sudo kindred list           show the names of your enrolled faces\n  sudo kindred remove NAME    forget one\n\nAdd --user LOGIN to act for someone else. Enrolling changes nothing about how you log in:\nsee /usr/share/doc/kindred/README.md for that.\n"
+pub const HELP: str = "Kindred recognises your face with an infrared camera.\n\n  sudo kindred setup [N]      find the infrared camera and remember it\n  sudo kindred add NAME       add your face under a name, such as 'me' or 'glasses'\n  sudo kindred pin            choose the PIN that goes with it (pin --remove: forget it)\n  sudo kindred test           check whether the camera recognises you\n  sudo kindred doctor         check that everything is set up, without the camera\n  sudo kindred list           show the names of your enrolled faces\n  sudo kindred remove NAME    forget one\n\nAdd --user LOGIN to act for someone else. None of this changes how you log in:\nsee /usr/share/doc/kindred/README.md for that.\n"
 
 @derive(std.Eq, std.Show)
-pub enum Command { Setup(Option<u64>), Enroll(str), Test, List, Remove(str) }
+pub enum Command { Setup(Option<u64>), Enroll(str), Pin, Unpin, Test, Doctor, List, Remove(str) }
 
 /// The command and the login it is for, if one was named. `None` for anything not understood.
 pub fn parse_command(a: [str]) -> Option<(Command, Option<str>)> {
@@ -21,6 +21,7 @@ pub fn parse_command(a: [str]) -> Option<(Command, Option<str>)> {
         user = .Some(a[n - 1].clone())
         n -= 2
     }
+    if n == 2 && a[0] == "pin" && a[1] == "--remove" { return .Some((.Unpin, user)) }
     if n == 0 || n > 2 || (n == 2 && a[1].starts_with("-")) { return .None }
     let c: Command = match a[0] {
         "setup" => {
@@ -29,8 +30,10 @@ pub fn parse_command(a: [str]) -> Option<(Command, Option<str>)> {
                 .Setup(.Some(d))
             }
         }
-        "enroll" => if n == 2 { .Enroll(a[1].clone()) } else { return .None },
+        "add" | "enroll" => if n == 2 { .Enroll(a[1].clone()) } else { return .None },
         "remove" => if n == 2 { .Remove(a[1].clone()) } else { return .None },
+        "pin" => if n == 1 { .Pin } else { return .None },
+        "doctor" => if n == 1 { .Doctor } else { return .None },
         "test" => if n == 1 { .Test } else { return .None },
         "list" => if n == 1 { .List } else { return .None },
         _ => return .None,
@@ -101,6 +104,15 @@ pub fn command(a: [str]) -> u8 needs { CamSys, HostSys, std.sys.Env, std.sys.Fs,
     try {
         let setting_up = parsed.0 is .Setup(_)
         let uid = if setting_up { 0 } else { target(parsed.1)? }
+        if parsed.0 is .Doctor {
+            let found: Vec<Finding> = []
+            examine_logins(uid, mut found)
+            if HostSys.step_down() == 0 { examine_faces(uid, mut found) } else { found.push(fix("system user", "'kindred' is missing; reinstall kindred")) }
+            return tell(found)?
+        }
+        // This asks for the password itself.
+        if parsed.0 is .Pin { return HostSys.pin(uid, 0).to_u8() }
+        if parsed.0 is .Unpin { return HostSys.pin(uid, 1).to_u8() }
         // Someone may have walked up to a terminal where sudo still remembers the password.
         if !(parsed.0 is .List) && !(parsed.0 is .Test) && HostSys.confirm() != 0 { fail Refused { why: "the password was not confirmed" } }
         // The test asks the service, whose socket is root's alone.
@@ -157,6 +169,6 @@ priv fn act(c: Command, uid: u32) -> u8 needs { CamSys, std.sys.Fs, std.sys.Stdi
             enroll(Place { store: STORE, models: MODELS, uid, camera: id }, name)?
             0
         }
-        .Test => 0, // done before stepping down
+        .Test | .Doctor | .Pin | .Unpin => 0, // done before stepping down
     }
 }
