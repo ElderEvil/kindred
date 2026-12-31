@@ -1,4 +1,4 @@
-<img src="docs/img/banner.svg" alt="Kindred: Blood recognizes its own." width="100%">
+<img src="docs/img/banner.png" alt="Kindred: Blood recognizes its own. An engraved gothic portrait in profile before a red moon, the veins at the temple turning into circuit lines." width="100%">
 
 **Native facial authentication for Linux, written in Blood.** Type a short PIN, look at the camera, and you are in.
 No cloud, no account, no pictures kept. It runs in your computer's veins and nowhere else.
@@ -160,5 +160,5 @@ Delete the lines from `/etc/pam.d/sudo` and `/etc/pam.d/kde` first, then remove 
 ## Bloodline: licence and credits
 
 Kindred is MIT, see `LICENSE`. The two models are downloaded and not part of this repository: YuNet (MIT) finds the
-face and SFace (Apache 2.0) recognises it. Their licences are in `models/`. The lettering in the banner is Grenze
-Gotisch (SIL Open Font License).
+face and SFace (Apache 2.0) recognises it. Their licences are in `models/`. The banner art was made with AI and shows
+an invented person; its lettering is Grenze Gotisch (SIL Open Font License).

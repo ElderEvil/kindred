@@ -30,3 +30,6 @@ __pycache__/
 *.png
 *.mp4
 *.npy
+
+# Drawings for the README, never camera pictures
+!docs/img/*.png
