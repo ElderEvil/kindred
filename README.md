@@ -1,19 +1,50 @@
-# Kindred
+<img src="docs/img/banner.svg" alt="Kindred: Blood recognizes its own." width="100%">
 
-**Native facial authentication for Linux, written in Blood.**
+**Native facial authentication for Linux, written in Blood.** Type a short PIN, look at the camera, and you are in.
+No cloud, no account, no pictures kept. It runs in your computer's veins and nowhere else.
 
 > [!WARNING]
 > Early and experimental: one person's project, tested on one computer (Bazzite, Fedora 45, KDE Plasma 6.8) with one
 > camera, without an independent security audit. A mistake in a login file can lock you out, so keep the way back
 > described below.
 
-It uses an infrared camera (the kind sold for
-"Windows Hello") and runs entirely on your computer. No picture is ever saved.
+## In cold blood: the facts
 
-Your face alone is never enough. It goes together with a short PIN, or with a security key. A good
-printed photo might pass the face check, so the second part matters.
+| | |
+|---|---|
+| **0.8 seconds** | median time from question to match, over ten live checks on one PC |
+| **2 factors, always** | your face plus a PIN or a security key. A face alone is never enough |
+| **0 pictures saved** | an enrolled face is kept as numbers, readable only by Kindred's own system user and root |
+| **0 network** | the camera service is cut off from it by systemd |
+| **110 checks** | on the installed package, with real systemd, `sudo` and a locked session |
 
-## Set up
+It needs an infrared camera, the kind sold for "Windows Hello". Ordinary webcams are the wrong blood type: a phone
+screen can fool them.
+
+## Circulation: how a check flows
+
+<img src="docs/img/flow.svg" alt="You type the PIN at the lock screen. A root helper checks it. Only then does the camera service look for your face. If both match, the screen opens. Anything else goes to your password." width="100%">
+
+The parts trust each other as little as possible. The lock screen never sees your PIN's hash, the camera service never
+sees your PIN, and only a complete yes from both counts. For `sudo` there is no helper: `sudo` is root already and asks
+the camera service itself.
+
+## Transfusion: build and install
+
+    models/get.sh               # once: downloads, checks and converts the two models
+    packaging/build-rpm.sh      # makes dist/kindred-*.rpm in a Fedora container
+    tests/package/run.sh        # blood work: tests that package in containers, without a camera
+
+You need podman, and the toolchain of Blood, Anomaly's pre-alpha language, in `~/.blood`. On Bazzite and other
+rpm-ostree systems, install the result and restart:
+
+    rpm-ostree install ./dist/kindred-*.rpm
+
+It adds a system user `kindred` that may use cameras (group `video`), a socket only root can reach, and one
+for lock screens that stays off until you switch it on. The service starts when something asks and stops after a quiet
+minute. No login setting is touched.
+
+## Give blood: set up your face
 
     sudo kindred setup          # finds the infrared camera
     sudo kindred add me         # look at the camera
@@ -24,14 +55,17 @@ Most of these ask for your password again, even if `sudo` still remembers it. No
 
 If something does not work, `sudo kindred doctor` checks every part, without taking a picture, and says what to do.
 
-## What installing does
+`doctor` takes your vital signs:
 
-It adds a system user `kindred` that may use cameras (group `video`), a socket only root can
-reach (and one for lock screens, which stays off until you
-switch it on). The
-service starts when something asks and stops after a quiet minute. No login setting is touched.
+    ok   service       ready
+    ok   PIN           set
+    off  sudo          does not use Kindred
+    ok   lock screen   PIN and face, or the password
+    ok   camera        infrared, 340x340, plugged in
+    ok   models        in place
+    ok   faces         me
 
-## Use it for sudo
+## Sworn in: use it for sudo
 
 `sudo kindred test` must say "recognised" first: it asks the same service in the same way as `sudo` will.
 
@@ -57,10 +91,10 @@ Now test in the first terminal. `-k` matters: without it `sudo` may remember you
 Unplug the camera and try the PIN once more: it must go on to the password. Only then close the root
 terminal. To undo everything, delete the line.
 
-### The KDE lock screen (experimental)
+## Out for blood: the KDE lock screen (experimental)
 
-Do this after `sudo` works. Kindred's side is tested with a stand-in for KDE's lock screen, so treat your first try
-as a test.
+Do this after `sudo` works. It has opened a real KDE 6.8 lock screen, but on one computer only, so treat your first
+try as a test.
 
 As with `sudo`, read `/etc/pam.d/kde` and the files it includes first. A `sufficient` line skips every `auth` line
 after it. If your system requires more than a password there (a one-time code, `pam_faillock preauth`), put the line
@@ -87,7 +121,7 @@ There is one box and one answer. Whatever does not unlock is also tried as your 
 right PIN with a face that was not recognised, or a camera that is missing. If your system uses `pam_faillock`, each
 counts as one wrong password. Do not use the `kde-face` slot: it is for a face alone, which Kindred does not offer.
 
-### A security key instead of the PIN
+## Blood oath: a security key instead of the PIN
 
 Register the key in a file only root can change, not in your home folder:
 
@@ -101,12 +135,12 @@ and use these two lines, always together:
 `pam_kindred.so face` reports the face alone. Never write `sufficient` before it, and delete both lines, not
 one, to undo this.
 
-## When it steps aside
+## Clotting: when it steps aside
 
 You are asked for the password as usual if the camera is missing or busy, over SSH, for `sudo`
 while the screen is locked, when somebody else is at the desk, or after 5 failed faces or PINs (for ten minutes).
 
-## Know the limits
+## Bad blood: know the limits
 
 - Kindred cannot tell your terminal from a hidden program already running in your account. Such a
   program could wait until you sit down, but it would also need your PIN.
@@ -118,19 +152,13 @@ while the screen is locked, when somebody else is at the desk, or after 5 failed
 - Works for `sudo` and the KDE lock screen. The login screen after starting the computer is not supported: your
   password there also opens the saved-password wallet.
 
-## Build
-
-    models/get.sh               # once: downloads, checks and converts the two models
-    packaging/build-rpm.sh      # makes dist/kindred-*.rpm in a Fedora container
-    tests/package/run.sh        # tests that package in containers, without a camera
-
-You need podman, and the Blood toolchain in `~/.blood`. 
-## Licence
-
-MIT, see `LICENSE`. The two models, which are downloaded and not part of this repository, are YuNet (MIT) and SFace
-(Apache 2.0); their licences are in `models/`.
-
-## Remove
+## Stop the bleeding: remove it
 
 Delete the lines from `/etc/pam.d/sudo` and `/etc/pam.d/kde` first, then remove the package. Your enrolled faces are in
 `/var/lib/kindred` and the PINs in `/etc/kindred/pins`.
+
+## Bloodline: licence and credits
+
+Kindred is MIT, see `LICENSE`. The two models are downloaded and not part of this repository: YuNet (MIT) finds the
+face and SFace (Apache 2.0) recognises it. Their licences are in `models/`. The lettering in the banner is Grenze
+Gotisch (SIL Open Font License).
