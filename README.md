@@ -50,6 +50,7 @@ supported.
 | KDE Plasma 6.8 lock screen, on Bazzite | works, on one PC |
 | `sudo` | works in Fedora 45 containers, not yet used on a real desktop |
 | Logitech BRIO | works |
+| Arch | package works in containers, no real desktop yet |
 | Other infrared cameras, other distributions | not tested |
 | Different people | very few, plus public photos |
 | Printed photos | not tested; a good one might pass the face check |

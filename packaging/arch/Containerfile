@@ -1,0 +1,9 @@
+# For building and testing the Arch package: podman build -t localhost/kindred-arch packaging/arch
+FROM docker.io/library/archlinux:base-devel
+# The image throws away documentation; the tests look for the login guide.
+RUN sed -i '/^NoExtract/d' /etc/pacman.conf
+RUN pacman -Syu --noconfirm --needed clang python pam-u2f dbus-broker-units util-linux procps-ng sudo namcap && useradd -m build
+# KDE's own login file, without KDE.
+RUN pacman -Sddw --noconfirm --cachedir /tmp kscreenlocker && tar -C / -xf /tmp/kscreenlocker-*.pkg.tar.zst usr/lib/pam.d/kde && rm /tmp/kscreenlocker-*
+# The system bus needs a machine ID, and the image has none.
+RUN rm -f /etc/machine-id && systemd-machine-id-setup

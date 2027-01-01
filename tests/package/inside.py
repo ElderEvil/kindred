@@ -1,13 +1,15 @@
 # Runs inside the throwaway container only: it edits /etc/pam.d/sudo there.
 import glob, os, pty, re, select, subprocess, sys, time
 bad = 0
+ARCH = os.path.exists("/usr/bin/pacman")
 PART = sys.argv[1]  # each part runs in its own container, at the same time
 def sh(c, **k): return subprocess.run(c, shell=True, text=True, capture_output=True, **k)
 def check(name, ok, note=""):
     global bad
     bad += not ok; print(("ok     " if ok else "WRONG  ") + name + (f"   [{note.strip()[-160:]}]" if not ok else ""), flush=True)
-def talk(cmd, answers, user="ann", limit=25):
+def talk(cmd, answers, user="ann", limit=25, keep=False):
     """Runs cmd on a terminal, typing each answer at a prompt ending in ': '."""
+    if ARCH and not keep: sh("faillock --user ann --reset")
     pid, fd = pty.fork()
     if pid == 0: os.execvp("runuser", ["runuser", "-u", user, "--", "sh", "-c", cmd]) if user else os.execvp("sh", ["sh", "-c", cmd])
     out = ""; seen = 0; end = time.time() + limit; answers = list(answers)
@@ -28,19 +30,24 @@ SUDO = "sudo -k; sudo id -u"
 won = lambda o: "\n0\r" in o or o.rstrip().endswith("\n0")
 
 print("== install")
-r = sh("rpm -i --nosignature /dist/kindred-*.rpm"); check("installs without complaint", r.returncode == 0, r.stderr)
+if ARCH: sh("userdel -r build")
+r = sh("pacman -U --noconfirm /dist/kindred-*.pkg.tar.zst" if ARCH else "rpm -i --nosignature /dist/kindred-*.rpm"); check("installs without complaint", r.returncode == 0, r.stderr)
 sh("systemd-tmpfiles --create"); check("system user exists, in group video", "video" in sh("id kindred").stdout, sh("id kindred").stdout)
 check("store is private", sh("stat -c '%a %U' /var/lib/kindred").stdout == "700 kindred\n")
 check("sudo's settings untouched", "kindred" not in open("/etc/pam.d/sudo").read())
-check("socket enabled by preset", sh("systemctl is-enabled kindred.socket").stdout.strip() == "enabled")
+if ARCH: check("socket stays off until enabled, as usual on Arch", sh("systemctl is-enabled kindred.socket").stdout.strip() == "disabled"); sh("systemctl enable kindred.socket")
+else: check("socket enabled by preset", sh("systemctl is-enabled kindred.socket").stdout.strip() == "enabled")
 sh("systemctl start kindred.socket"); check("socket is root's alone", sh("stat -c '%a %U' /run/kindred/verify.sock").stdout == "600 root\n")
 sh("useradd ann; useradd bob; echo ann:correct-horse | chpasswd; echo 'ann ALL=(ALL) ALL' > /etc/sudoers.d/ann")
-sh("sed -i '0,/^auth/s//auth sufficient pam_kindred.so\\nauth/' /etc/pam.d/sudo")
+# Arch's shared file starts by asking whether the account is locked, so Kindred's line needs that question before it.
+GUARD = "auth required pam_faillock.so preauth\\nauth required pam_env.so\\n" if ARCH else ""
+sh(f"sed -i '0,/^auth/s//{GUARD}auth sufficient pam_kindred.so\\nauth/' /etc/pam.d/sudo")
+if ARCH: sh("sed -i '0,/^account/s//account required pam_faillock.so\\naccount/' /etc/pam.d/sudo")
 
 def daemon(word):
     sh("systemctl stop kindred.socket kindred.service; pkill -f fake_daemon"); time.sleep(0.2)
     subprocess.Popen(["python3", "/tests/package/fake_daemon.py", word]); time.sleep(0.4)
-fresh = lambda: sh("rm -f /run/kindred-pin/*")
+fresh = lambda: sh("rm -f /run/kindred-pin/*; faillock --user ann --reset")
 MATCH, NO = "6d3a91c5", "92c56e3a"
 if PART != "service":
     talk("env -u SUDO_UID kindred pin --user ann", ["482913", "482913"], None); sh("touch /var/lib/kindred/1000.knd")
@@ -136,6 +143,16 @@ if PART == "other":
     o = talk(SUDO, []); check("real pam_u2f, key not plugged in, nothing typed: no", not won(o), o)
     open(P, "w").write(plain)
     
+    if ARCH:
+        print("== Arch's own account lock")
+        fresh(); [talk("sudo -k; sudo id -u", ["bad-word"] * 3, keep=True) for _ in range(2)]
+        n = sum(l.rstrip().endswith("V") for l in sh("faillock --user ann").stdout.splitlines()); sh("rm -f /run/kindred-pin/*")
+        o = talk(SUDO, ["482913"], keep=True); check("a locked account stays locked, even for the right PIN and face", n >= 3 and not won(o), f"{n} " + o)
+        fresh(); tally = lambda: sum(l.rstrip().endswith("V") for l in sh("faillock --user ann").stdout.splitlines())
+        for _ in range(3):
+            talk("sudo -k; sudo id -u", ["bad-word"], keep=True); before = tally(); o = talk(SUDO, ["482913"], keep=True)
+            check("a wrong password, then PIN and face: in, and the count starts again", before > 0 and won(o) and tally() == 0, f"{before} {tally()} " + o)
+        fresh(); o = talk(SUDO, ["482913"]); check("and opens again once the lock is lifted", won(o), o)
     print("== an account lock after wrong passwords")
     fresh(); open(P, "w").write("""auth required pam_faillock.so preauth deny=3 silent
     auth sufficient pam_kindred.so
@@ -164,14 +181,16 @@ if PART == "lock":
     print("== the lock screen")
     sh("cc -o /usr/local/bin/try_pam /tests/package/try_pam.c -lpam; systemctl start dbus.socket"); check("the lock screen helper is off until switched on", sh("systemctl is-active kindred-unlock.socket").stdout.strip() == "inactive")
     sh("systemctl start kindred-unlock.socket")
-    open("/etc/pam.d/kde", "w").write("auth sufficient pam_kindred.so unlock\nauth substack password-auth\naccount include password-auth\n")
+    open("/etc/pam.d/kde", "w").write("auth required pam_shells.so\nauth requisite pam_nologin.so\nauth required pam_faillock.so preauth\nauth required pam_env.so\nauth sufficient pam_kindred.so unlock\n" + open("/usr/lib/pam.d/kde").read().split("\n", 1)[1] if ARCH else "auth sufficient pam_kindred.so unlock\nauth substack password-auth\naccount include password-auth\n")
     # A real login of ann's at seat0, and a process under her service manager as KDE starts its lock screen.
     sh("systemd-run --unit desk -p PAMName=login -p User=ann -E XDG_SEAT=seat0 -E XDG_SESSION_TYPE=wayland -E XDG_SESSION_CLASS=user sleep 600"); time.sleep(1.5)
     sid = sh("loginctl show-seat seat0 -p ActiveSession --value").stdout.strip()
     show = sh(f"loginctl show-session {sid} -p Name -p Active -p Class -p Remote").stdout; check("ann is at the desk", "Name=ann" in show and "Active=yes" in show, show + sh("loginctl; journalctl -u desk --no-pager | tail -5").stdout)
     hint = lambda on: sh(f"busctl call org.freedesktop.login1 $(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager GetSession s {sid} | cut -d'\"' -f2) org.freedesktop.login1.Session SetLockedHint b {on}")
     G = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/locker.scope"
-    def screen(*typed, user="ann"): return sh(f"mkdir -p {G}; echo $$ > {G}/cgroup.procs; runuser -u {user} -- try_pam kde ann " + " ".join(f"'{t}'" for t in typed)).stdout
+    def screen(*typed, user="ann", keep=False):
+        if ARCH and not keep: sh("faillock --user ann --reset")
+        return sh(f"mkdir -p {G}; echo $$ > {G}/cgroup.procs; runuser -u {user} -- try_pam kde ann " + " ".join(f"'{t}'" for t in typed)).stdout
     log = lambda: sh("journalctl --no-pager -o cat -u 'kindred-unlock@*' | tail -3").stdout
     yes = lambda o: o.rstrip().endswith("UNLOCKED")
     r = hint("true"); check("the session says it is locked", "yes" in sh(f"loginctl show-session {sid} -p LockedHint").stdout, r.stderr)
@@ -192,6 +211,8 @@ if PART == "lock":
     for _ in range(5): screen("111111")
     o = screen("482913"); check("paused after five wrong PINs", not yes(o) and "paused" in o, o)
     o = screen("correct-horse"); check("password works while paused", yes(o), o)
+    if ARCH:
+        fresh(); [screen("bad-word", keep=True) for _ in range(3)]; o = screen("482913", keep=True); check("a locked account stays locked here too", not yes(o), o)
     fresh(); hint("false"); o = screen("482913"); check("not while the screen is unlocked", not yes(o) and "Look" not in o, o)
     for _ in range(6): screen("111111")
     check("and wrong PINs are not even tried then", not glob.glob("/run/kindred-pin/*"), str(glob.glob("/run/kindred-pin/*")))
@@ -215,9 +236,14 @@ if PART == "service":
     check("sees the service, the models, the PIN and sudo", all(row(o, w).startswith("ok") for w in ("service", "models", "PIN", "sudo")), o.stdout)
     check("the lock screen is off, not wrong", row(o, "lock screen").startswith("off"), o.stdout)
     P = "/etc/pam.d/sudo"; plain = open(P).read()
-    open("/etc/pam.d/kde", "w").write("auth sufficient pam_kindred.so unlock\nauth include password-auth\n"); o = doc(); check("a lock screen without its helper", "enable --now kindred-unlock.socket" in row(o, "lock screen"), o.stdout)
+    open("/etc/pam.d/kde", "w").write(("auth required pam_faillock.so preauth\n" if ARCH else "") + "auth sufficient pam_kindred.so unlock\nauth include " + ("system-auth" if ARCH else "password-auth") + "\n"); o = doc(); check("a lock screen without its helper", "enable --now kindred-unlock.socket" in row(o, "lock screen"), o.stdout)
     sh("systemctl start kindred-unlock.socket"); o = doc(); check("and with it", row(o, "lock screen").startswith("ok"), o.stdout); sh("systemctl stop kindred-unlock.socket")
     open(P, "w").write(plain.replace("pam_kindred.so", "pam_kindred.so face")); o = doc(); check("warns about a face alone", "DANGER" in row(o, "sudo"), o.stdout); open(P, "w").write(plain)
+    shared = "/etc/pam.d/system-auth"; was = open(shared).read()
+    open(P, "w").write("auth sufficient pam_kindred.so\nauth include system-auth\n"); open(shared, "w").write("auth required pam_faillock.so preauth\n" + was)
+    o = doc(); check("notices a skipped account lock inside a shared file", "skips the lock" in row(o, "sudo"), o.stdout)
+    open(P, "w").write("auth optional pam_faillock.so preauth\nauth sufficient pam_kindred.so\nauth include system-auth\n"); o = doc(); check("an optional check does not count", "skips the lock" in row(o, "sudo"), o.stdout)
+    open(P, "w").write("auth required pam_faillock.so preauth\nauth sufficient pam_kindred.so\nauth include system-auth\n"); o = doc(); check("and is content once it comes first", row(o, "sudo").startswith("ok"), o.stdout); open(shared, "w").write(was); open(P, "w").write(plain)
     open("/etc/pam.d/other-login", "w").write("auth sufficient \\\n  pam_kindred.so face\n"); open("/etc/pam.d/su", "a").write("\nauth include other-login\n")
     o = doc(); check("finds it in any other login file, even on a continued line", "DANGER" in row(o, "other-login") and "does not belong" in row(o, "other-login"), o.stdout); sh("rm /etc/pam.d/other-login; sed -i '/other-login/d' /etc/pam.d/su")
     pid, fd = pty.fork()
@@ -230,7 +256,7 @@ if PART == "service":
 
 if PART == "service":
     print("== removing the package")
-    sh("pkill -f fake_daemon"); r = sh("rpm -e kindred"); check("uninstalls", r.returncode == 0, r.stderr)
+    sh("pkill -f fake_daemon"); r = sh("pacman -R --noconfirm kindred" if ARCH else "rpm -e kindred"); check("uninstalls", r.returncode == 0, r.stderr)
     check("nothing left in the system folders", not sh("find /usr -iname '*kindred*'").stdout.strip(), sh("find /usr -iname '*kindred*'").stdout)
     o = talk(SUDO, ["correct-horse"]); print("       sudo with the line left behind: " + ("password still works" if won(o) else "LOCKED OUT: " + o.strip()[-120:]))
 

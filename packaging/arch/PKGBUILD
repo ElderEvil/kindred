@@ -1,0 +1,52 @@
+# Maintainer: ElderEvil <15215050+ElderEvil@users.noreply.github.com>
+pkgname=kindred
+pkgver=0.4.1
+pkgrel=1
+# Blood changes with every release, so this uses the official build of the version Kindred was tested with.
+_bloodver=0.0.28
+pkgdesc='Infrared face authentication with a PIN or security key, for sudo and the KDE lock screen (experimental)'
+arch=('x86_64')
+url='https://github.com/ElderEvil/kindred'
+# Kindred and YuNet are MIT, SFace is Apache-2.0.
+license=('MIT' 'Apache-2.0')
+depends=('glibc' 'libxcrypt' 'pam' 'systemd' 'systemd-libs')
+makedepends=('clang')
+optdepends=('pam-u2f: a security key instead of the PIN')
+install=kindred.install
+# Blood strips its own output.
+options=('!strip' '!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
+        "$pkgname-yunet-$pkgver.kndm::$url/releases/download/v$pkgver/yunet.kndm"
+        "$pkgname-sface-$pkgver.kndm::$url/releases/download/v$pkgver/sface.kndm"
+        "https://github.com/anomalyco/blood/releases/download/v$_bloodver/blood-$_bloodver-linux-x86_64.tar.gz")
+noextract=("$pkgname-yunet-$pkgver.kndm" "$pkgname-sface-$pkgver.kndm" "blood-$_bloodver-linux-x86_64.tar.gz")
+sha256sums=('7a09180911109a640d3abd5ce058dced81809736115ab434a0531817473a4a37'
+            '33b7dae234ed39652d3bc48624f9dfb484032cea4da622b1438c451f86b4e3c8'
+            '65fa53976dde923780dc5c9ce861eef4e0fcd760e405adfcdf2b3acc1fbbb736'
+            '6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b')
+
+prepare() {
+  mkdir -p toolchain home
+  tar -xzf "blood-$_bloodver-linux-x86_64.tar.gz" -C toolchain
+  cd "$pkgname-$pkgver"
+  cp "../$pkgname-yunet-$pkgver.kndm" models/yunet.kndm
+  cp "../$pkgname-sface-$pkgver.kndm" models/sface.kndm
+  # Arch has no /usr/libexec.
+  sed -i 's#/usr/libexec/kindred#/usr/lib/kindred#' csrc/sys.c pam/set_pin.c packaging/kindred-unlock@.service
+  sed -i 's#/libexec/kindred#/lib/kindred#' Makefile
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  HOME="$srcdir/home" make BLOOD="$srcdir/toolchain/blood" LIBDIR=/usr/lib
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  HOME="$srcdir/home" "$srcdir/toolchain/blood" test
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  HOME="$srcdir/home" make install BLOOD="$srcdir/toolchain/blood" DESTDIR="$pkgdir" PREFIX=/usr LIBDIR=/usr/lib
+}

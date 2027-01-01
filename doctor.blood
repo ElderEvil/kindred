@@ -66,6 +66,48 @@ priv fn pam(path: str) -> Wired needs { std.sys.Fs } {
     }
 }
 
+/// A login file by the name another one includes it with. Empty if it is not there.
+priv fn shared(name: str) -> str needs { std.sys.Fs } {
+    for dir in ["/etc/pam.d", "/usr/lib/pam.d"] {
+        if there("$dir/$name") {
+            return try { std.sys.Fs.read_text("$dir/$name")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        }
+    }
+    ""
+}
+
+/// Whether this line, or a file it includes, asks if the account is locked after wrong passwords.
+/// `enforced`: count it only if PAM must obey the answer.
+priv fn asks_lock(line: Vec<str>, enforced: bool, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth == 0 || line.len() < 3 || (line[0] != "auth" && line[0] != "-auth") { return false }
+    if line[1] == "include" || line[1] == "substack" {
+        for l in pam_lines(shared(line[2])) { if asks_lock(l, enforced, depth - 1) { return true } }
+        return false
+    }
+    if enforced { return line.len() >= 4 && line[0] == "auth" && (line[1] == "required" || line[1] == "requisite") && line[2] == "pam_faillock.so" && line[3] == "preauth" }
+    let text = std.text.join(line, " ")
+    text.contains("pam_faillock.so") && text.contains(" preauth")
+}
+
+/// True when the question whether the account is locked comes only after Kindred's line, which skips it.
+priv fn skips_lock(text: str) -> bool needs { std.sys.Fs } {
+    let passed = false
+    for line in pam_lines(text) {
+        if std.text.join(line, " ").contains("pam_kindred") { passed = true; continue }
+        if !passed && asks_lock(line, true, 8) { return false }
+        if passed && asks_lock(line, false, 8) { return true }
+    }
+    false
+}
+
+/// A good finding, unless the file lets Kindred past a locked account.
+priv fn in_use(what: str, path: str, say: str) -> Finding needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if skips_lock(text) {
+        fix(what, "works, but skips the lock after too many wrong passwords. Open a root terminal (sudo -s), then set up $path again as /usr/share/doc/kindred/docs/LOGIN.md says for your system, with every line it lists")
+    } else { good(what, say) }
+}
+
 /// Lines doctor does not know. It cannot say what they do, so it never suggests removing part of them.
 /// Only sudo's and the lock screen's own files may use Kindred at all.
 priv fn unknown(what: str, path: str, w: Wired) -> Finding {
@@ -89,14 +131,14 @@ priv fn examine_logins(uid: u32, mut out: Vec<Finding>) needs { std.sys.Fs } {
     let s = pam(SUDO_FILE)
     out.push(match s {
         .Off => off("sudo", "does not use Kindred"),
-        .Pin => good("sudo", "PIN and face, or the password"),
-        .WithKey => good("sudo", "face and a security key, or the password"),
+        .Pin => in_use("sudo", SUDO_FILE, "PIN and face, or the password"),
+        .WithKey => in_use("sudo", SUDO_FILE, "face and a security key, or the password"),
         .Unlock | .Risky | .Unknown => unknown("sudo", SUDO_FILE, s),
     })
     let k = pam(KDE_FILE)
     out.push(match k {
         .Off => off("lock screen", "does not use Kindred"),
-        .Unlock => if there("/run/kindred/unlock.sock") { good("lock screen", "PIN and face, or the password") } else {
+        .Unlock => if there("/run/kindred/unlock.sock") { in_use("lock screen", KDE_FILE, "PIN and face, or the password") } else {
             fix("lock screen", "its helper is not running: sudo systemctl enable --now kindred-unlock.socket")
         },
         .Pin | .WithKey | .Risky | .Unknown => unknown("lock screen", KDE_FILE, k),

@@ -1,0 +1,15 @@
+post_install() {
+  echo '==> Nothing about logging in has changed. To set up your face:'
+  echo '      sudo systemctl enable --now kindred.socket'
+  echo '      sudo kindred setup'
+  echo '==> Then read /usr/share/doc/kindred/docs/LOGIN.md, with the part about Arch.'
+}
+
+pre_remove() {
+  if grep -qs pam_kindred /etc/pam.d/*; then
+    echo '==> These login files still use Kindred. Take out every line you added for it now.'
+    echo '    With a security key that is both lines: the pam_u2f.so line alone would accept the key by itself.'
+    grep -l pam_kindred /etc/pam.d/*
+  fi
+  systemctl disable --now kindred.socket kindred-unlock.socket kindred.service >/dev/null 2>&1 || true
+}

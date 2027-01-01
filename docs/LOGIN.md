@@ -61,9 +61,48 @@ There is one box and one answer. Whatever does not unlock is also tried as your 
 right PIN with a face that was not recognised, or a camera that is missing. If your system uses `pam_faillock`, each
 counts as one wrong password. Do not use the `kde-face` slot: it is for a face alone, which Kindred does not offer.
 
+## On Arch
+
+Read the section above for what you are setting up first, then use these lines instead of its own. Arch locks an account
+after three wrong passwords, and that check is inside the shared file `system-auth`. Kindred's line alone would skip it,
+so the check goes in front. Keep every line that is already there: without the `include` line below them, these lines
+would let anyone in.
+
+Switch the service on first: `sudo systemctl enable --now kindred.socket`
+
+**sudo:** in `/etc/pam.d/sudo`, directly above `auth include system-auth`:
+
+    auth       required     pam_faillock.so preauth
+    auth       required     pam_env.so
+    auth       sufficient   pam_kindred.so
+
+and directly above `account include system-auth`, so that getting in also forgets earlier wrong passwords:
+
+    account    required     pam_faillock.so
+
+**The KDE lock screen:** Arch keeps its file in `/usr/lib/pam.d`, where updates replace it. Your own copy counts
+instead. If `/etc/pam.d/kde` already exists, somebody set it up on purpose: stop here. Otherwise:
+
+    test -e /etc/pam.d/kde && echo STOP || sudo cp /usr/lib/pam.d/kde /etc/pam.d/kde
+
+In the copy, directly above `auth include system-local-login`:
+
+    auth       required     pam_shells.so
+    auth       requisite    pam_nologin.so
+    auth       required     pam_faillock.so preauth
+    auth       required     pam_env.so
+    auth       sufficient   pam_kindred.so unlock
+
+Three wrong PINs there lock the account like three wrong passwords, normally for ten minutes. Unlocking with Kindred does
+not forget earlier wrong ones; unlocking with the password does. To undo it, delete the `/etc/pam.d/kde` you made.
+
+`sudo kindred doctor` checks that the account lock is not skipped. These lines are tested in a container only, not on a
+real Arch desktop. A security key instead of the PIN works for `sudo`
+only: there, the two lines below take the place of the `pam_kindred.so` line, and the others stay.
+
 ## A security key instead of the PIN
 
-Register the key in a file only root can change, not in your home folder:
+For `sudo` only, not for the lock screen. Register the key in a file only root can change, not in your home folder:
 
     pamu2fcfg -u "$USER" | sudo tee -a /etc/u2f_mappings
 
