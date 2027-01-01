@@ -20,7 +20,7 @@ source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
         "$pkgname-sface-$pkgver.kndm::$url/releases/download/v$pkgver/sface.kndm"
         "https://github.com/anomalyco/blood/releases/download/v$_bloodver/blood-$_bloodver-linux-x86_64.tar.gz")
 noextract=("$pkgname-yunet-$pkgver.kndm" "$pkgname-sface-$pkgver.kndm" "blood-$_bloodver-linux-x86_64.tar.gz")
-sha256sums=('7a09180911109a640d3abd5ce058dced81809736115ab434a0531817473a4a37'
+sha256sums=('bab0e60ad5fc31346d57268c4abd1b9822a74829f342ddc16edc48c44efcbdea'
             '33b7dae234ed39652d3bc48624f9dfb484032cea4da622b1438c451f86b4e3c8'
             '65fa53976dde923780dc5c9ce861eef4e0fcd760e405adfcdf2b3acc1fbbb736'
             '6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b')
