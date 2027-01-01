@@ -1,0 +1,323 @@
+/// Tries every reachable state of two small worlds: the face limits, which run the real code of
+/// `limits.blood`, and the PIN-and-face unlock, which is a model of `pam/unlock.c` and `pam/pin.c`.
+/// The model is written by hand. If those files change, change it too.
+namespace kindred
+
+trait World<S, A> {
+    fn start(w: Self) -> S;
+    fn moves(w: Self, s: S, mut out: Vec<A>);
+    fn step(w: Self, s: S, a: A) -> S;
+    /// The rule that `s` breaks, or nothing.
+    fn broken(w: Self, s: S) -> str;
+}
+
+struct Explored<S> {
+    states: Vec<S>,
+    moves: u64,
+    /// The first broken rule and the shortest way there, or nothing.
+    broken: str,
+    path: str,
+}
+
+/// Breadth first, until there is no new state.
+priv fn explore<W: World<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Show>(w: W) -> Explored<S> {
+    let states: Vec<S> = [w.start()]
+    let known: Map<S, u64> = Map.new()
+    known.insert(w.start(), 0)
+    let from: Vec<u64> = [0]
+    let by: Vec<str> = [""]
+    let moves: u64 = 0
+    let i: u64 = 0
+    while i < states.len() {
+        let s = states[i].clone()
+        let why = w.broken(s)
+        if why.len() > 0 {
+            let path = ""
+            let at = i
+            while at > 0 { path = "${by[at]}; $path"; at = from[at] }
+            return Explored { states, moves, broken: why, path }
+        }
+        let next: Vec<A> = []
+        w.moves(s, mut next)
+        for a in next {
+            moves += 1
+            let n = w.step(s, a)
+            if !known.contains(n) {
+                known.insert(n.clone(), states.len())
+                states.push(n)
+                from.push(i)
+                by.push("$a")
+            }
+        }
+        i += 1
+    }
+    Explored { states, moves, broken: "", path: "" }
+}
+
+// ---- The face limits: real code ----
+
+/// The clock stands still at `T0` and the saved times move into the past instead, so that the
+/// number of states is finite. One step is 200 seconds: three of them are the ten minutes.
+/// Every step reads the limits back from disk, which caps a pause at ten minutes.
+/// Too coarse to see the edge of the one-minute limit on starts; `attempt_tests.blood` has that.
+priv const T0: u64 = 1000000000000000
+priv const STEP_NS: u64 = 200000000000
+priv const TEN_MINUTES_NS: u64 = 600000000000
+priv const USER: u32 = 1000
+
+@derive(Eq, Hash, Copy, Show)
+enum Deed { Ask, Match, Fail, Cancel, Restart, Wait }
+
+@derive(Eq, Hash, Show)
+struct Faces {
+    /// What the daemon would have on disk.
+    saved: Vec<u8>,
+    running: bool,
+    /// Counted by the test on its own: failures in this step and the two before it.
+    f0: u64, f1: u64, f2: u64,
+    /// Starts in this step.
+    starts: u64,
+    /// Steps the face must still stay off, and whether it was used anyway.
+    off: u64,
+    cheated: bool,
+    /// The saved limits could not be read back.
+    lost: bool,
+}
+
+@derive(Eq, Copy)
+enum FaceBug { None, ForgetsOnRestart }
+
+@derive(Copy)
+struct FaceWorld { bug: FaceBug }
+
+priv fn older(times: [u64]) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for t in times { if T0 - t + STEP_NS < TEN_MINUTES_NS { kept.push(t - STEP_NS) } }
+    kept
+}
+
+priv fn restarted(bytes: [u8]) -> Option<Vec<u8>> {
+    try {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/run")?
+            std.sys.Fs.write("/run/limits", bytes.to_vec())?
+            .Some(limits_bytes(load_limits("/run", T0)?))
+        }
+    } catch { Refused { .. } | std.sys.IoError { .. } => .None }
+}
+
+/// The rule in the test's own words: five failures within ten minutes turn the face off for ten.
+priv fn failed(mut s: Faces) {
+    s.f0 += 1
+    if s.f0 + s.f1 + s.f2 >= 5 { s.off = 3; s.f0 = 0; s.f1 = 0; s.f2 = 0 }
+}
+
+impl World<Faces, Deed> for FaceWorld {
+    fn start(_m: Self) -> Faces {
+        Faces { saved: limits_bytes(Limits.new()), running: false, f0: 0, f1: 0, f2: 0, starts: 0, off: 0, cheated: false, lost: false }
+    }
+    fn moves(_m: Self, s: Faces, mut out: Vec<Deed>) {
+        if s.running { out.push(.Match); out.push(.Fail); out.push(.Cancel) } else { out.push(.Ask); out.push(.Wait) }
+        out.push(.Restart)
+    }
+    fn step(m: Self, s: Faces, a: Deed) -> Faces {
+        let n = s.clone()
+        let parsed: Option<Limits> = try { .Some(parse_limits(s.saved, T0)?) } catch { Refused { .. } => .None }
+        let .Some(l) = parsed else { n.lost = true; return n }
+        match a {
+            .Ask => {
+                if l.admit(USER, T0) {
+                    n.running = true
+                    n.starts += 1
+                    if s.off > 0 || n.starts > 10 { n.cheated = true }
+                }
+            }
+            .Match => {
+                l.settle(USER, T0, Outcome { verdict: .Match, counted: false })
+                n.running = false; n.f0 = 0; n.f1 = 0; n.f2 = 0
+            }
+            .Fail => {
+                l.settle(USER, T0, Outcome { verdict: .NoMatch, counted: true })
+                n.running = false
+                failed(mut n)
+            }
+            .Cancel => {
+                l.settle(USER, T0, Outcome { verdict: .Unavailable, counted: false })
+                n.running = false
+            }
+            .Restart => {
+                if m.bug == .ForgetsOnRestart {
+                    l = Limits.new()
+                } else {
+                    let .Some(b) = restarted(s.saved) else { n.lost = true; return n }
+                    n.saved = move b
+                }
+                if s.running { failed(mut n) }
+                n.running = false
+                if m.bug == .None { return n }
+            }
+            .Wait => {
+                for i in 0..l.records.len() {
+                    l.records[i].failures = older(l.records[i].failures)
+                    l.records[i].starts = []
+                    let off = l.records[i].off_until
+                    l.records[i].off_until = if off > T0 + STEP_NS { off - STEP_NS } else { 0 }
+                }
+                n.f2 = s.f1; n.f1 = s.f0; n.f0 = 0; n.starts = 0
+                if s.off > 0 { n.off = s.off - 1 }
+            }
+        }
+        n.saved = limits_bytes(l)
+        n
+    }
+    fn broken(_m: Self, s: Faces) -> str {
+        if s.cheated { "an attempt started that should have been refused" } else if s.lost { "the limits were lost" } else { "" }
+    }
+}
+
+test "face limits hold in every reachable state, through restarts" {
+    let all = explore<FaceWorld, Faces, Deed>(FaceWorld { bug: .None })
+    assert all.broken == "" && all.path == ""
+    // Not true just because nothing happens: attempts do start, and the face does get switched off.
+    assert all.states.len() > 500
+    assert any(all.states, { s => s.running && s.starts == 10 })
+    assert any(all.states, { s => s.off == 3 })
+    // Nobody is shut out for good: with the pause over, the real code lets the next attempt in.
+    for s in all.states {
+        if s.off == 0 && s.starts < 10 && !s.running {
+            assert FaceWorld.step(FaceWorld { bug: .None }, s, .Ask).running
+        }
+    }
+    assert explore<FaceWorld, Faces, Deed>(FaceWorld { bug: .ForgetsOnRestart }).broken == "an attempt started that should have been refused"
+}
+
+priv fn any<S>(states: [S], f: S -> bool) -> bool {
+    for s in states { if f(s) { return true } }
+    false
+}
+
+// ---- PIN and face: a model of the C helper ----
+
+/// Where one helper is. `right` is whether its PIN was the right one.
+@derive(Eq, Hash, Copy, Show)
+enum At { Idle, Counted { right: bool }, Compared { right: bool }, Looking { right: bool }, Seen { right: bool, face: bool } }
+
+@derive(Eq, Hash, Copy, Show)
+enum Move { Type { who: u64, right: bool }, Go { who: u64, face: bool }, Kill { who: u64 }, ScreenOpens, ScreenLocks, Wait }
+
+/// Three helpers, the most that systemd allows one user at a time. Checking the session for the last
+/// time and answering are one step here; in C the screen could change between the two.
+@derive(Eq, Hash, Copy, Show)
+struct Door {
+    a: At, b: At, c: At,
+    locked: bool,
+    /// The counter the helper keeps, and five-minute steps since it last changed (2 is "long ago").
+    count: u64, age: u64,
+    /// Counted by the test on its own: wrong PINs started in this step and in the one before.
+    /// A right PIN starts the count again, in the helper and here. So the wrong ones being checked at that
+    /// very moment go free: two at most, and only while the owner types the right PIN.
+    g0: u64, g1: u64,
+    /// The last answer was "open". Was the PIN right, the face right, and the screen locked?
+    opened: bool, pin: bool, face: bool, was_locked: bool,
+}
+
+@derive(Eq, Copy)
+enum DoorBug { None, CountsLate, NoSecondLook, FaceAlone, PinAlone }
+
+@derive(Copy)
+struct DoorWorld { bug: DoorBug }
+
+priv fn at(s: Door, who: u64) -> At { if who == 0 { s.a } else if who == 1 { s.b } else { s.c } }
+priv fn put(mut s: Door, who: u64, w: At) { if who == 0 { s.a = w } else if who == 1 { s.b = w } else { s.c = w } }
+
+impl World<Door, Move> for DoorWorld {
+    fn start(_m: Self) -> Door {
+        Door { a: .Idle, b: .Idle, c: .Idle, locked: true, count: 0, age: 2, g0: 0, g1: 0, opened: false, pin: false, face: false, was_locked: false }
+    }
+    fn moves(_m: Self, s: Door, mut out: Vec<Move>) {
+        for who in 0..3u64 {
+            if at(s, who) is .Idle {
+                out.push(.Type { who, right: true })
+                out.push(.Type { who, right: false })
+            } else {
+                out.push(.Go { who, face: true })
+                out.push(.Go { who, face: false })
+                out.push(.Kill { who })
+            }
+        }
+        out.push(if s.locked { .ScreenOpens } else { .ScreenLocks })
+        // A helper lives eight seconds, so none is left after five minutes.
+        if s.a is .Idle && s.b is .Idle && s.c is .Idle { out.push(.Wait) }
+    }
+    fn step(m: Self, s: Door, a: Move) -> Door {
+        let n = s
+        n.opened = false; n.pin = false; n.face = false; n.was_locked = false
+        match a {
+            .Type { who, right } => {
+                // First the session, then the counter, and only then the PIN.
+                if !s.locked { return n }
+                if s.age >= 2 { n.count = 0 }
+                if n.count >= 5 { return n }
+                if m.bug != .CountsLate { n.count += 1; n.age = 0 }
+                if !right { n.g0 += 1 }
+                put(mut n, who, .Counted { right })
+            }
+            .Go { who, face } => match at(s, who) {
+                .Idle => {}
+                .Counted { right } => put(mut n, who, .Compared { right })
+                .Compared { right } => {
+                    if m.bug == .CountsLate { n.count += 1; n.age = 0 }
+                    // A right PIN clears the counter. Whoever knows it has no need to guess.
+                    if right { n.count = 0; n.g0 = 0; n.g1 = 0 }
+                    put(mut n, who, if right || m.bug == .FaceAlone { .Looking { right } } else { .Idle })
+                }
+                .Looking { right } => put(mut n, who, .Seen { right, face })
+                .Seen { right, face: matched } => {
+                    put(mut n, who, .Idle)
+                    if (matched || m.bug == .PinAlone) && (s.locked || m.bug == .NoSecondLook) {
+                        n.opened = true; n.pin = right; n.face = matched; n.was_locked = s.locked
+                        n.locked = false
+                    }
+                }
+            }
+            .Kill { who } => put(mut n, who, .Idle)
+            .ScreenOpens => { n.locked = false }
+            .ScreenLocks => { n.locked = true }
+            .Wait => { n.g1 = s.g0; n.g0 = 0; n.age = std.num.min(s.age + 1, 2) }
+        }
+        n
+    }
+    fn broken(_m: Self, s: Door) -> str {
+        if s.opened && !s.pin { return "opened without the PIN" }
+        if s.opened && !s.face { return "opened without the face" }
+        if s.opened && !s.was_locked { return "answered for a screen that was not locked" }
+        if s.g0 + s.g1 > 5 { return "more than five wrong PINs in ten minutes without a right one" }
+        ""
+    }
+}
+
+priv fn door(bug: DoorBug) -> Explored<Door> { explore<DoorWorld, Door, Move>(DoorWorld { bug }) }
+
+test "the screen opens only with PIN and face, in every reachable state" {
+    let all = door(.None)
+    assert all.broken == "" && all.path == ""
+    // It does open, and wrong PINs do get used up.
+    assert any(all.states, { s => s.opened })
+    assert any(all.states, { s => s.g0 == 5 })
+    // The owner is never shut out for good: after the pause, the right PIN and face open it.
+    let w = DoorWorld { bug: .None }
+    for s in all.states {
+        if s.locked && s.age == 2 && s.a is .Idle {
+            let n = DoorWorld.step(w, s, .Type { who: 0, right: true })
+            for _ in 0..4 { n = DoorWorld.step(w, n, .Go { who: 0, face: true }) }
+            assert n.opened
+        }
+    }
+}
+
+test "the unlock check notices each planted mistake" {
+    assert door(.CountsLate).broken == "more than five wrong PINs in ten minutes without a right one"
+    assert door(.NoSecondLook).broken == "answered for a screen that was not locked"
+    assert door(.FaceAlone).broken == "opened without the PIN"
+    assert door(.PinAlone).broken == "opened without the face"
+}

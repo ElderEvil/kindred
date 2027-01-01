@@ -3,6 +3,8 @@
 **Native facial authentication for Linux, written in Blood.** Type a short PIN, look at the camera, and you are in.
 No cloud, no online account, no pictures kept. It runs in your computer's veins and nowhere else.
 
+[Install](#transfusion-install) · [Log in with it](docs/LOGIN.md) · [What is tested](#blood-type-what-has-been-tested) · [Security](SECURITY.md) · [Releases](https://github.com/ElderEvil/kindred/releases)
+
 > [!WARNING]
 > Early and experimental: one person's project, tested on one computer (Bazzite, Fedora 45, KDE Plasma 6.8) with one
 > camera, without an independent security audit. A mistake in a login file can lock you out, so follow
@@ -15,6 +17,10 @@ No cloud, no online account, no pictures kept. It runs in your computer's veins 
 - **No pictures saved, no network.** A face is kept as numbers only Kindred's own system user and root can read.
 - **Your password stays the way in** when the camera is missing or busy, over SSH, or for ten minutes after five
   failures. Your system's own lockout rules still apply: a failed try at the lock screen can count as a wrong password.
+
+- **The rules are checked in every reachable state** of two small models: one runs the real code that limits face
+  attempts, the other is a hand-written copy of the PIN-and-face steps with three tries at once. Time moves in steps of
+  minutes, and the camera, the face recognition and the C code itself are not covered.
 
 <img src="docs/img/flow.svg" alt="You type the PIN at the lock screen. A root helper checks it. Only then does the camera service look for your face. If both match, the screen opens. Anything else goes to your password." width="100%">
 
@@ -68,7 +74,15 @@ supported.
     packaging/build-rpm.sh      # makes dist/kindred-*.rpm in a Fedora container
     tests/package/run.sh        # tests that package in containers, without a camera
 
-You need podman, and the toolchain of Blood, Anomaly's pre-alpha language, in `~/.blood`.
+You need podman, and the toolchain of Blood, Anomaly's pre-alpha language, in `~/.blood`. `blood test` runs the unit
+tests and the rule checks in `rules_tests.blood`.
+
+Or paste this into your coding agent. It builds and tests only; do the login files yourself, with
+[docs/LOGIN.md](docs/LOGIN.md):
+
+```text
+Clone https://github.com/ElderEvil/kindred, read its README, then build it and run its tests. Do not install it or change any login file.
+```
 
 ## Stop the bleeding: remove it
 
